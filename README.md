@@ -11,7 +11,7 @@
 | `train.py` | 訓練迴圈：LB 損失從第 1 步起、梯度範數分組（backbone / circuit_router / cell_pool / clip_scale）、Phase A 每 T=200 步重組、Phase B 凍結 M、驗證時另測「交換 Step 1/2 順序」的掉分 |
 | `continual.py` | Stage 2 持續學習：交集保護濾網 `select_editable_cells`、稀疏編輯器與逐段撤銷帳本 `SparseAtomicEditor` |
 | `smoke_test.py` | CPU 冒煙測試 |
-| `tests/` | pytest：參數與算力稽核、batched 與 loop 等價、三個變體、持續學習帳本 |
+| `tests/` | pytest：參數與算力稽核、batched 與 loop 等價、五個變體、持續學習帳本 |
 | `smoke_results/` | 冒煙測試的輸出（log、JSON 報告、逐步 log.jsonl；`log_peer_free.jsonl` 是 PEER-CoE-Free 的 400 步紀錄；`log_gate_x1_before_fix.jsonl` 與 `report_before_review_fix.json` 是門控修正前的對照）；`coverage_sweep.md` 是覆蓋率實驗 |
 | `experiments/` | `make_data.py` 產生資料，`sweep.py` 跑一組覆蓋率實驗，`variants_400.py` 跑任一手臂 400 步，`fullsize_audit.py` 算全尺寸參數與乘加量，`results*.jsonl` 是結果 |
 
@@ -33,6 +33,8 @@ python train.py --arm dense_iso  # Std-Transformer，12 層 FFN 都寬 1280（= 
 python train.py --arm dyn_coe_ucb    # 重組時給閒置細胞 UCB 探索加分
 python train.py --arm unipool_coe    # 所有 CoME 層共用一個 32,768 顆的細胞池
 python train.py --arm dyn_coe_gated  # 電路 768 顆，每 token 再挑 512 顆
+python train.py --arm proto_coe      # 成員由可學習的原型與細胞鍵決定，吃得到 LM 梯度
+python train.py --arm core_sat_coe   # 每條電路一半核心細胞永不重組，另一半衛星細胞每輪各自重組
 # share_penalty 隨步數衰減（預設 constant 1.0，不衰減）
 python train.py --come_layers 4,8 --share_penalty_schedule cosine --share_penalty_final 0.3
 # 其他：--lr（預設 3e-4）、--share_penalty、--circuit_dispatch loop|batched
@@ -115,6 +117,31 @@ log 寫在 `runs/come_v2/log.jsonl`，每筆含 `loss, lb_loss, backbone_grad_no
 - **`unipool_coe`（跨層共用細胞池）**：一個 `SharedCellPool`（`unipool_n_cells`，預設 32,768）只在模型上註冊一次，每個 CoME 層各有自己的 M、A、A_obs、routers 與共享專家。`count_params` 只算一次。log 另有 `xlayer_cell_set_jaccard`、`xlayer_circuit_best_match_jaccard`、`unipool_union_coverage`。每層 G×m = 16,384，所以單層覆蓋率上限是 50%。
 - **`dyn_coe_gated`（電路內二次稀疏）**：每條電路收 `gated_member_size`=768 顆（預設 1.5·m），每輪選 Top-1 電路後，用輕量門控 `(x·Q)·k_i`（Q ∈ R^{d×32}，每顆細胞一個 32 維鍵）挑 512 顆，權重 512·softmax（平均 1）。鍵不做 weight decay。目前用遮罩的 GEMM，768 顆都會算，實際乘加量比名義高（6 層版 0.953 vs 0.828）。G×768 > N，所以初始成員表是循環切片，每顆細胞屬於 1 或 2 條電路。
 - V 的初始化一律用每輪的**活躍**細胞數：std = 1/√(C·k·512·d)，所以 gated 版與主組相同。
+
+## 兩個高階成群變體（2026-12-11 第二份工作計畫）
+
+400 步對照見 `smoke_results/variants_smoke_summary.md`。兩組都是 C=2、每輪 Top-1、每層每 token 活躍 1,024 顆。
+
+### `proto_coe`：可微電路原型成群
+
+- 每層多兩個參數：原型 `P_proto [G, proto_dim]` 與細胞鍵 `K_cell [N, proto_dim]`（`proto_dim`=32）。全尺寸參數比 dyn_coe 多 0.55%（[4,8] 191.94M 對 190.89M）。
+- 親和度 `S = cos(P_g, K_i) / proto_temp`（`proto_temp`=0.1），fp32，形狀 [G, N]。
+- 成員表 M：初始化與每次重組都對 S 做和其他手臂相同的重疊 top-m 分配（round-robin、`max_overlap`、`share_penalty`）。Phase A 每 `regroup_every` 步重組，Phase B 凍結。不收集 EMA 統計。
+- **STE 梯度橋接**：被選中的細胞的隱藏單元乘上 `1 + (σ(S_sel) − σ(S_sel).detach())`。
+  - 梯度與計畫的 `(1 − σ).detach() + σ` 完全相同（dσ/dS）。
+  - 計畫的寫法在浮點下只是「約等於 1」；這個寫法前向值**剛好是 1.0**，所以輸出、尺度、loop 與 batched 的等價都不受影響（有測試）。
+  - 梯度只會回到成員細胞的 `K_cell` 列；非成員的鍵要等重組時才可能被選中。`P_proto` 與 `K_cell` 不做 weight decay（餘弦只看方向）。
+- **防塌縮損失**：`proto_div_coef · ||norm(P)norm(P)ᵀ − I||²_F / G`（`proto_div_coef`=0.01）加進 lb_loss。訓練時 lb_loss 整體再乘 `lb_coef`=0.01，所以它在總損失裡的權重實際是 1e-4。log 有 `proto_div` 與 `proto_max_cos`（原型間最大餘弦）。
+
+### `core_sat_coe`：Core-Satellite 雙區電路與分輪成員表
+
+- `GroupingConfig.core_frac`=0.5：每條電路 512 顆裡前 256 欄是核心、後 256 欄是衛星。
+- **分輪成員表**：`M [C, G, m]`、`A`、`A_obs [C, G, N]`；第 t 輪用 `M[t]`，統計也收進 `A[t]`。
+- **核心**：初始化時從隨機排列切出互斥的 G×256 顆，兩輪共用同一組核心，**永遠不重組**（log 的 `core_churn` 一律 0.0）。
+- **衛星**：初始化時兩輪用同一張表（剩下的細胞切片），之後每次重組依各自的 `A[t]` 重新挑選。不會選到該電路自己的核心細胞；`max_overlap` 與 `share_penalty` 只算該輪的衛星成員。
+- 指標：每輪的電路指標取平均；`cell_coverage_frac` 是兩輪合起來被用到的細胞比例；另有 `xround_sat_jaccard`、`xround_M_jaccard`、`sat_churn_rate`、`core_churn`。
+- 參數量與 dyn_coe 完全相同。
+- 持續學習：`select_editable_cells(..., protect_core_cells=True)`（預設）會排除所有核心細胞（任一電路的核心），S 只會是衛星細胞；候選細胞用每一輪自己的成員表。
 
 ## Stage 2 持續學習（`continual.py`，規格書第 5 節）
 

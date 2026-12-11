@@ -8,7 +8,8 @@ from config import ModelConfig, GroupingConfig
 from model import CoMEv2
 
 torch.set_num_threads(1)
-ARMS = ["dense", "dense_iso", "dyn_coe", "dyn_coe_ucb", "unipool_coe", "dyn_coe_gated", "peer_free"]
+ARMS = ["dense", "dense_iso", "dyn_coe", "dyn_coe_ucb", "unipool_coe", "dyn_coe_gated", "proto_coe",
+        "core_sat_coe", "peer_free"]
 
 
 def ffn_macs(mc, layers):
@@ -35,6 +36,7 @@ def ffn_macs(mc, layers):
             nom += base + route
             impl += 3 * d * C * mem + 3 * d * mc.d_shared + route      # masked GEMM computes all 768 rows
         else:
+            # proto_coe: S and the STE gate are computed per forward (G*m*r, not per token): no per-token cost
             route = C * d * mc.n_circuits
             nom += base + route; impl += base + route
     return nom, impl

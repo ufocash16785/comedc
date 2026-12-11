@@ -1,4 +1,4 @@
-# 7 組 400 步 CPU 冒煙對照（2026-12-11）
+# 9 組 400 步 CPU 冒煙對照（2026-12-11）
 
 這份是**冒煙測試**：確認每一組都能跑完、沒有 NaN、結構指標合理。它不是調超參，也不能拿來排名。400 步的小模型上，電路分支還沒長大，主要差異來自骨幹。
 
@@ -10,7 +10,9 @@
   - peer_free：4 個 head × top-16。
 - 訓練：400 步、batch 16 × 64 token、lr 3e-3。每 40 步重組一次，前 70% 步數內重組。
 - 資料：真實文字（`smoke_results/coverage_sweep.md` 第二輪的 text 資料，本機約 6MB 英文，byte-level）。
-- 每組 3 個 seed（1、2、3）。表中是平均，括號是最小到最大值。原始結果在 `experiments/results_step5_variants.jsonl`，重現方式：`experiments/variants_400.py <arm> <seed>`。
+- 每組 3 個 seed（1、2、3）。表中是平均，括號是最小到最大值。
+  - 原始結果：前 7 組在 `experiments/results_step5_variants.jsonl`；proto_coe 與 core_sat_coe 在 `experiments/results_plan2_variants.jsonl`（另多跑了 seed 0，不列入表）。
+  - 重現方式：`experiments/variants_400.py <arm> <seed>`。
 
 ## 全尺寸參數與 FFN 乘加量（`smoke_results/fullsize_audit.json`）
 
@@ -24,6 +26,8 @@ FFN 乘加量是每 token 的 FFN 加路由乘加量，以 dense（12 層 × 204
 | dyn_coe_ucb | 190.89M | 325.57M | 0.939 | 0.818 |
 | unipool_coe（共用 32,768 顆） | 190.89M | 174.57M | 0.939 | 0.818 |
 | dyn_coe_gated | 191.99M | 328.86M | 0.943（實作 0.984） | 0.828（實作 0.953） |
+| proto_coe | 191.94M | 328.72M | 0.939 | 0.818 |
+| core_sat_coe | 190.89M | 325.57M | 0.939 | 0.818 |
 | peer_free | 191.59M | 327.68M | 0.954 | 0.861 |
 
 注意兩點：
@@ -43,6 +47,8 @@ FFN 乘加量是每 token 的 FFN 加路由乘加量，以 dense（12 層 × 204
 | dyn_coe_ucb | 1.34M | 2.413（2.395–2.430） | 0.300 | 0.551 | 0.054 | 0.709 | 無 |
 | unipool_coe | 1.34M | 2.450（2.398–2.520） | 0.144 | 0.339（單層，上限 0.5） | 0.034 | 0.693 | 無 |
 | dyn_coe_gated | 1.42M | 2.486（2.420–2.553） | 0.307 | 0.985 | 0.035 | 0.656 | 無 |
+| proto_coe | 1.41M | 2.313（2.239–2.354） | 0.236 | 0.755 | 0.018 | 0.189 | 無 |
+| core_sat_coe | 1.34M | 2.357（2.323–2.382） | 0.195 | 0.660（兩輪合計） | 0.039 | 0.316（衛星 0.632，核心 0） | 無 |
 | peer_free | 1.41M | 2.216（2.194–2.258） | 0.123 | 1.000（被選過的比例） | — | — | 無 |
 
 ## 各變體的驗收
@@ -75,8 +81,24 @@ FFN 乘加量是每 token 的 FFN 加路由乘加量，以 dense（12 層 × 204
 - 電路容量放大到 1.5 倍後，覆蓋率 0.985；這是因為 G×768 = 1.5N，不是學出來的效果。
 - swap_penalty 與 dyn_coe 同量級。
 
+### proto_coe（可微原型成群）
+
+- 梯度流：STE 的前向值剛好是 1.0（輸出與不加閘門時逐位元相同），`P_proto` 與 `K_cell` 都拿到非零、有限的梯度；loop 與 batched 的梯度差 < 1e-5（`tests/test_proto_coe.py`）。
+- 沒有塌縮：原型間最大餘弦 0.42（0.40–0.44），`proto_div` 從初始化時約 0.94 降到 0.41。電路間 Jaccard 0.018，最大值遠小於 1。
+- churn 0.19，明顯低於 dyn_coe 的 0.66：成員由連續學習的 S 決定，重組之間變化較平滑。
+- 防塌縮損失照計畫併進 lb_loss，所以總損失裡的權重是 lb_coef × proto_div_coef = 1e-4。
+
+### core_sat_coe（核心固定、衛星分輪）
+
+- 6 次重組的 `core_churn` 一律 0.0；核心欄位與初始化時逐一相同，核心與衛星不重複（`tests/test_core_sat_coe.py`）。
+- 兩輪的衛星確實分化：初始化時兩輪衛星相同，400 步後同一條電路兩輪的衛星 Jaccard 0.055，整張表（含共用核心）0.381。
+- 整體 churn 0.32，但這是因為核心那一半不動；**衛星本身的 churn 是 0.63**，和 dyn_coe 差不多。在這個規模下，「移動靶」只解決了核心那一半。
+- 覆蓋率：每輪 0.627，兩輪合計 0.660。
+- 持續學習：`protect_core_cells=True` 時 S 不含任何核心細胞（關掉保護時候選裡確實有核心細胞），編輯後撤銷，logits `max_abs_diff == 0.0`。
+
 ## 結論
 
-- 7 組都跑完 400 步，3 個 seed 都沒有 NaN。
+- 9 組都跑完 400 步，3 個 seed 都沒有 NaN。
+- proto_coe 與 core_sat_coe 在這個玩具設定上的 val loss 比 dyn_coe 好（2.31、2.36 對 2.44），但差距在 seed 變異範圍內，而且照紀律沒有調超參，不能當成它們較好的證據。
 - val loss 的排序（dense、peer_free 最好，電路組較差）與上一輪的觀察一致：小模型短訓練時，大的電路分支反而拖累。這不能推到正式規模。
 - 要比架構，請在 4090 上用 `--come_layers 4,8` 長訓練，至少同時跑 dyn_coe、dense_iso（兩種口徑）與 peer_free。

@@ -40,5 +40,9 @@ print(json.dumps({
     "cov": last.get("cell_coverage_frac"), "jac": last.get("circuit_overlap_jaccard"),
     "churn_last": ch[-1] if ch else None, "churn": [round(c, 3) for c in ch],
     **{k: last[k] for k in ("xlayer_cell_set_jaccard", "xlayer_circuit_best_match_jaccard",
-                            "unipool_union_coverage") if k in last},
+                            "unipool_union_coverage", "proto_div", "proto_max_cos", "xround_sat_jaccard",
+                            "xround_M_jaccard", "cell_coverage_frac_round_mean") if k in last},
+    **({"core_churn_max": max(x["core_churn"] for x in s if "sat_churn_rate" in x),
+        "sat_churn": [round(x["sat_churn_rate"], 3) for x in s if "sat_churn_rate" in x]}
+       if any("sat_churn_rate" in x for x in s) else {}),
 }), flush=True)
