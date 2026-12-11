@@ -1,0 +1,412 @@
+"""CoME v2.0 — Dynamic Overlapping-Circuit CoME (from-scratch pretraining).
+
+Spec sections implemented here:
+  1.1  12-layer Pre-Norm decoder, d=768, 12 heads, tied embeddings; CoME on chosen layers.
+  1.2  Cell pool (U, W_gate, V in R^{N x d}, d_cell = 1), overlapping membership table M [G, m],
+       group-level gather, C rounds of independent circuit routers (fp32 softmax, top-k),
+       inner residual  x^(t) = x^(t-1) + 1/sqrt(C) * sum_g s_{t,g} Circuit_g(x^(t-1)),
+       output y = x^(C) + E_shared(x^(0)).
+  2.1  EMA co-activation A [G, N] (members from the forward pass, plus random candidate cells),
+       overlapping top-m regrouping with a max-overlap cap r_max.
+  3.1  Init: U, W_gate ~ N(0, 1/sqrt(d)), V ~ N(0, 1/sqrt(C*k*m*d)); routers independent.
+  3.2  Per-round load-balance loss; structural metrics (Jaccard overlap, coverage, churn).
+"""
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from config import ModelConfig, GroupingConfig
+
+
+# --------------------------------------------------------------------------- backbone
+class RMSNorm(nn.Module):
+    def __init__(self, d, eps=1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(d))
+
+    def forward(self, x):
+        xf = x.float()
+        xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
+        return (xf * self.weight.float()).type_as(x)
+
+
+def rope_cache(seq_len, head_dim, base, device):
+    inv = 1.0 / (base ** (torch.arange(0, head_dim, 2, device=device).float() / head_dim))
+    t = torch.arange(seq_len, device=device).float()
+    freqs = torch.outer(t, inv)
+    return freqs.cos(), freqs.sin()
+
+
+def apply_rope(x, cos, sin):
+    # x: [B, H, T, hd]
+    x1, x2 = x[..., 0::2], x[..., 1::2]
+    cos, sin = cos[None, None], sin[None, None]
+    out = torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1)
+    return out.flatten(-2).type_as(x)
+
+
+class Attention(nn.Module):
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.n_head = cfg.n_head
+        self.hd = cfg.d_model // cfg.n_head
+        self.qkv = nn.Linear(cfg.d_model, 3 * cfg.d_model, bias=False)
+        self.proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        self.proj.is_residual_out = True
+
+    def forward(self, x, cos, sin):
+        B, T, D = x.shape
+        q, k, v = self.qkv(x).view(B, T, 3, self.n_head, self.hd).permute(2, 0, 3, 1, 4)
+        q, k = apply_rope(q, cos[:T], sin[:T]), apply_rope(k, cos[:T], sin[:T])
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        return self.proj(y.transpose(1, 2).reshape(B, T, D))
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, d, hidden):
+        super().__init__()
+        self.w_gate = nn.Linear(d, hidden, bias=False)
+        self.w_up = nn.Linear(d, hidden, bias=False)
+        self.w_down = nn.Linear(hidden, d, bias=False)
+        self.w_down.is_residual_out = True
+
+    def forward(self, x):
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+# --------------------------------------------------------------------------- CoME layer
+class DynamicCircuitFFN(nn.Module):
+    """Overlapping-circuit cell pool with C-round CoE relay. Replaces the FFN of one block."""
+
+    def __init__(self, cfg: ModelConfig, gcfg: GroupingConfig):
+        super().__init__()
+        N, d, G, m, C, k = cfg.n_cells, cfg.d_model, cfg.n_circuits, cfg.circuit_size, cfg.n_rounds, cfg.k_grp
+        assert m <= N and k <= G
+        assert G * m <= N * gcfg.max_overlap, "G*m slots cannot fit under the overlap cap r_max"
+        self.N, self.d, self.G, self.m, self.C, self.k = N, d, G, m, C, k
+        self.gcfg = gcfg
+
+        # cell pool: row i of U / W_gate / V is cell i  (d_cell = 1)
+        self.U = nn.Parameter(torch.empty(N, d))
+        self.W_gate = nn.Parameter(torch.empty(N, d))
+        self.V = nn.Parameter(torch.empty(N, d))
+        for p in (self.U, self.W_gate, self.V):
+            p.is_cell_pool = True
+        # C independent circuit routers R_t in R^{d x G}
+        self.routers = nn.ParameterList([nn.Parameter(torch.empty(d, G)) for _ in range(C)])
+        for r in self.routers:
+            r.is_router = True
+        self.shared = SwiGLU(d, cfg.d_shared)   # shared dense expert E_hat
+
+        # slow-timescale state (buffers -> saved in checkpoints, no gradient)
+        self.register_buffer("M", torch.zeros(G, m, dtype=torch.long))
+        self.register_buffer("A", torch.zeros(G, N))          # EMA co-activation (biased)
+        self.register_buffer("A_obs", torch.zeros(G, N))      # #EMA updates per entry (bias correction)
+        self.register_buffer("_stat_sum", torch.zeros(G * N), persistent=False)
+        self.register_buffer("_stat_cnt", torch.zeros(G * N), persistent=False)
+        self.register_buffer("_usage", torch.zeros(C, G), persistent=False)        # token counts per round
+        self.register_buffer("_joint", torch.zeros(G, G), persistent=False)        # round1 x round2 top-1 co-use
+
+        self.collect_stats = False   # turned on by the trainer on stats steps
+        self.swap_rounds = False     # eval-only ablation: apply routers in reverse order (spec 4, gate 2)
+        self.cfg = cfg
+
+    # ---- init (spec 3.1) ----
+    @torch.no_grad()
+    def reset_parameters(self, generator=None):
+        cfg = self.cfg
+        a_uw = 1.0 / math.sqrt(self.d)
+        a_v = 1.0 / math.sqrt(self.C * self.k * self.m * self.d)
+        if cfg.init_arg_is_variance:
+            a_uw, a_v = math.sqrt(a_uw), math.sqrt(a_v)
+        self.U.normal_(0.0, a_uw, generator=generator)
+        self.W_gate.normal_(0.0, a_uw, generator=generator)
+        self.V.normal_(0.0, a_v, generator=generator)   # NOT zero: no double-zero deadlock
+        for r in self.routers:                           # independent random init per round
+            r.normal_(0.0, cfg.router_init_std, generator=generator)
+        if self.gcfg.init_disjoint:
+            perm = torch.randperm(self.N, generator=generator)[: self.G * self.m]
+            self.M.copy_(perm.view(self.G, self.m).sort(dim=1).values)
+        else:
+            self.M.copy_(torch.stack([torch.randperm(self.N, generator=generator)[: self.m]
+                                      for _ in range(self.G)]).sort(dim=1).values)
+        self.A.zero_(); self.A_obs.zero_()
+
+    # ---- forward ----
+    def forward(self, x0):
+        """x0: [B, T, d] (already RMS-normed block input). Returns (delta, lb_loss)."""
+        B, T, d = x0.shape
+        x0f = x0.reshape(-1, d)
+        n = x0f.shape[0]
+        G, m, C, k = self.G, self.m, self.C, self.k
+
+        # group-level gather: G*m rows, independent of batch / seq length
+        Mf = self.M.reshape(-1)
+        Ug = self.U[Mf].view(G, m, d)
+        Wg = self.W_gate[Mf].view(G, m, d)
+        Vg = self.V[Mf].view(G, m, d)
+
+        x = x0f
+        lb_total = x0f.new_zeros((), dtype=torch.float32)
+        order = list(range(C))[::-1] if self.swap_rounds else list(range(C))
+        top1_per_round = []
+        for t in order:
+            R = self.routers[t]
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                probs = torch.softmax(x.float() @ R.float(), dim=-1)      # [n, G] fp32
+            topv, topi = probs.topk(k, dim=-1)                              # [n, k]
+            top1_per_round.append(topi[:, 0])
+
+            # load-balance loss for this round (Switch-style): G * sum_g f_g * P_g
+            counts = torch.bincount(topi.reshape(-1), minlength=G).float()
+            f = counts / (n * k)
+            P = probs.mean(0)
+            lb_total = lb_total + G * (f.detach() * P).sum()
+            if self.training:
+                self._usage[t] += counts.detach()
+
+            # dispatch: sort (token, slot) pairs by circuit, one dense GEMM per circuit
+            flat_c = topi.reshape(-1)
+            flat_tok = torch.arange(n, device=x.device).repeat_interleave(k)
+            flat_w = topv.reshape(-1)
+            sort_idx = torch.argsort(flat_c, stable=True)
+            tok_sorted, w_sorted = flat_tok[sort_idx], flat_w[sort_idx]
+            bounds = counts.long().cumsum(0).tolist()
+            delta = torch.zeros_like(x)
+            start = 0
+            for g in range(G):
+                end = bounds[g]
+                if end == start:
+                    continue
+                toks = tok_sorted[start:end]
+                xs = x[toks]                                                # [n_g, d]
+                h = F.silu(xs @ Wg[g].t()) * (xs @ Ug[g].t())               # [n_g, m]
+                out = h @ Vg[g]                                             # [n_g, d]
+                delta.index_add_(0, toks, (out * w_sorted[start:end, None].to(out.dtype)).to(delta.dtype))
+                if self.collect_stats and self.training:
+                    self._collect(g, xs.detach(), h.detach())
+                start = end
+            x = x + delta / math.sqrt(C)
+
+        if self.training and C >= 2 and k == 1 and not self.swap_rounds:
+            j = top1_per_round[0] * G + top1_per_round[1]
+            self._joint += torch.bincount(j, minlength=G * G).view(G, G).float()
+
+        y_minus_x0 = (x - x0f) + self.shared(x0f)   # y - x^(0); the block adds this to the residual
+        return y_minus_x0.view(B, T, d), lb_total / C
+
+    # ---- co-activation statistics (spec 2.1 step 1, no grad) ----
+    @torch.no_grad()
+    def _collect(self, g, xs, h):
+        N = self.N
+        # members: activation strength a_i = |SiLU(x.w_gate_i) * (x.u_i)| is already in h
+        a_mem = h.float().abs().mean(0)                                     # [m]
+        idx = g * N + self.M[g]
+        self._stat_sum.index_add_(0, idx, a_mem)
+        self._stat_cnt.index_add_(0, idx, torch.ones_like(a_mem))
+        # random candidate cells (so non-members can earn their way into circuit g)
+        nc = self.gcfg.stats_candidates
+        if nc <= 0:
+            return
+        S = self.gcfg.stats_tokens_per_circuit
+        if xs.shape[0] > S:
+            xs = xs[torch.randint(0, xs.shape[0], (S,), device=xs.device)]
+        cand = torch.randint(0, N, (nc,), device=xs.device)
+        hc = F.silu(xs @ self.W_gate[cand].t().to(xs.dtype)) * (xs @ self.U[cand].t().to(xs.dtype))
+        a_c = hc.float().abs().mean(0)
+        idx = g * N + cand
+        self._stat_sum.index_add_(0, idx, a_c)
+        self._stat_cnt.index_add_(0, idx, torch.ones_like(a_c))
+
+    @torch.no_grad()
+    def commit_stats(self):
+        """Fold this step's accumulated activations into the EMA matrix A (call once per optimizer step)."""
+        cnt = self._stat_cnt.view(self.G, self.N)
+        seen = cnt > 0
+        if seen.any():
+            mean = self._stat_sum.view(self.G, self.N) / cnt.clamp_min(1)
+            dcy = self.gcfg.ema_decay
+            self.A[seen] = dcy * self.A[seen] + (1 - dcy) * mean[seen]
+            self.A_obs[seen] += 1
+        self._stat_sum.zero_(); self._stat_cnt.zero_()
+
+    def affinity(self):
+        """Bias-corrected EMA; never-observed entries get -1 (below any real |activation| >= 0)."""
+        corr = 1 - self.gcfg.ema_decay ** self.A_obs
+        return torch.where(self.A_obs > 0, self.A / corr.clamp_min(1e-12), torch.full_like(self.A, -1.0))
+
+    # ---- overlapping top-m regrouping (spec 2.1 step 2) ----
+    @torch.no_grad()
+    def regroup(self, generator=None):
+        G, m, N = self.G, self.m, self.N
+        rmax, pen, chunk = self.gcfg.max_overlap, self.gcfg.overlap_penalty, self.gcfg.assign_chunk
+        score = self.affinity()
+        scale = score.clamp_min(0).mean().clamp_min(1e-8)
+        counts = torch.zeros(N, device=score.device)
+        taken = torch.zeros(G, N, dtype=torch.bool, device=score.device)
+        filled = [0] * G
+        # circuits take turns (random order each round) picking `chunk` cells -> no circuit
+        # can grab all the hot cells before the cap kicks in
+        while min(filled) < m:
+            order = torch.randperm(G, generator=generator).tolist()
+            for g in order:
+                need = min(chunk, m - filled[g])
+                if need == 0:
+                    continue
+                s = score[g].clone()
+                excess = (counts - rmax + 1).clamp_min(0)
+                if math.isinf(pen):
+                    s[excess > 0] = -float("inf")
+                else:
+                    s = s - pen * excess * scale
+                if self.gcfg.share_penalty > 0:
+                    s = s - self.gcfg.share_penalty * counts * scale
+                s[taken[g]] = -float("inf")
+                pick = s.topk(need).indices
+                taken[g, pick] = True
+                counts[pick] += 1
+                filled[g] += need
+        new_M = torch.stack([taken[g].nonzero().squeeze(1) for g in range(G)])   # sorted indices
+        old_M = self.M.clone()
+        churn = self._churn(old_M, new_M)
+        self.M.copy_(new_M)
+        return {"membership_churn_rate": churn}
+
+    def _churn(self, old_M, new_M):
+        G, N = self.G, self.N
+        old_b = torch.zeros(G, N, dtype=torch.bool, device=old_M.device).scatter_(1, old_M, True)
+        new_b = torch.zeros(G, N, dtype=torch.bool, device=old_M.device).scatter_(1, new_M, True)
+        kept = (old_b & new_b).sum(1).float()
+        return float(1 - (kept / self.m).mean())
+
+    # ---- structural metrics (spec 3.2) ----
+    @torch.no_grad()
+    def structure_metrics(self):
+        G, N, m = self.G, self.N, self.m
+        B = torch.zeros(G, N, device=self.M.device).scatter_(1, self.M, 1.0)
+        inter = B @ B.t()
+        union = 2 * m - inter
+        jac = inter / union
+        off = ~torch.eye(G, dtype=torch.bool, device=jac.device)
+        adj = torch.stack([jac[g, (g + 1) % G] for g in range(G)])
+        mult = B.sum(0)
+        return {
+            "circuit_overlap_jaccard": float(jac[off].mean()),        # mean over all circuit pairs
+            "circuit_overlap_jaccard_adj": float(adj.mean()),        # circuits g and g+1 (literal reading of the spec)
+            "circuit_overlap_jaccard_max": float(jac[off].max()),
+            "cell_coverage_frac": float((mult > 0).float().mean()),
+            "cell_max_overlap": int(mult.max()),
+        }
+
+    @torch.no_grad()
+    def pop_routing_stats(self):
+        out = {}
+        u = self._usage
+        if u.sum() > 0:
+            p = u / u.sum(1, keepdim=True).clamp_min(1)
+            ent = -(p * p.clamp_min(1e-12).log()).sum(1) / math.log(self.G)   # 1.0 = perfectly balanced
+            out["router_usage_entropy"] = [round(float(e), 4) for e in ent]
+            out["router_max_load"] = [round(float(v), 4) for v in p.max(1).values]
+        J = self._joint
+        if J.sum() > 0:
+            out["cross_round_asymmetry"] = float((J - J.t()).norm() / J.norm().clamp_min(1e-8))
+        self._usage.zero_(); self._joint.zero_()
+        return out
+
+
+# --------------------------------------------------------------------------- model
+class Block(nn.Module):
+    def __init__(self, cfg: ModelConfig, gcfg: GroupingConfig, use_come: bool):
+        super().__init__()
+        self.norm1 = RMSNorm(cfg.d_model, cfg.norm_eps)
+        self.attn = Attention(cfg)
+        self.norm2 = RMSNorm(cfg.d_model, cfg.norm_eps)
+        self.use_come = use_come
+        self.ffn = DynamicCircuitFFN(cfg, gcfg) if use_come else SwiGLU(cfg.d_model, cfg.d_ff_dense)
+
+    def forward(self, h, cos, sin):
+        h = h + self.attn(self.norm1(h), cos, sin)
+        if self.use_come:
+            delta, lb = self.ffn(self.norm2(h))
+            return h + delta, lb
+        return h + self.ffn(self.norm2(h)), None
+
+
+class CoMEv2(nn.Module):
+    def __init__(self, cfg: ModelConfig, gcfg: GroupingConfig, seed: int = 0):
+        super().__init__()
+        self.cfg = cfg
+        self.embed = nn.Embedding(cfg.vocab_size, cfg.d_model)
+        self.blocks = nn.ModuleList(
+            [Block(cfg, gcfg, i in set(cfg.come_layers)) for i in range(cfg.n_layer)])
+        self.norm_f = RMSNorm(cfg.d_model, cfg.norm_eps)
+        self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
+        if cfg.tie_embeddings:
+            self.lm_head.weight = self.embed.weight
+        cos, sin = rope_cache(cfg.max_seq_len, cfg.d_model // cfg.n_head, cfg.rope_base, "cpu")
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
+        self._init(seed)
+
+    @torch.no_grad()
+    def _init(self, seed):
+        gen = torch.Generator().manual_seed(seed)
+        std = self.cfg.init_std
+        res_std = std / math.sqrt(2 * self.cfg.n_layer)      # DEFAULT GPT-2 style residual scaling
+        for mod in self.modules():
+            if isinstance(mod, nn.Linear):
+                mod.weight.normal_(0.0, res_std if getattr(mod, "is_residual_out", False) else std, generator=gen)
+            elif isinstance(mod, nn.Embedding):
+                mod.weight.normal_(0.0, std, generator=gen)
+        for m_ in self.come_modules():
+            m_.reset_parameters(gen)
+
+    def come_modules(self):
+        return [b.ffn for b in self.blocks if b.use_come]
+
+    def forward(self, idx, targets=None):
+        B, T = idx.shape
+        h = self.embed(idx)
+        lb = h.new_zeros((), dtype=torch.float32)
+        n_come = 0
+        for blk in self.blocks:
+            h, lb_i = blk(h, self.rope_cos, self.rope_sin)
+            if lb_i is not None:
+                lb, n_come = lb + lb_i, n_come + 1
+        logits = self.lm_head(self.norm_f(h))
+        lb = lb / max(n_come, 1)
+        if targets is None:
+            return logits, lb
+        loss = F.cross_entropy(logits.float().view(-1, logits.size(-1)), targets.reshape(-1))
+        return logits, loss, lb
+
+    # ---- parameter groups for separate grad-norm monitoring (spec 3.3) ----
+    def param_groups(self):
+        cell, router, backbone = [], [], []
+        seen = set()
+        for p in self.parameters():
+            if id(p) in seen:
+                continue
+            seen.add(id(p))
+            if getattr(p, "is_cell_pool", False):
+                cell.append(p)
+            elif getattr(p, "is_router", False):
+                router.append(p)
+            else:
+                backbone.append(p)
+        return {"backbone": backbone, "circuit_router": router, "cell_pool": cell}
+
+    def count_params(self):
+        groups = self.param_groups()
+        total = sum(p.numel() for g in groups.values() for p in g)
+        emb = self.embed.weight.numel()
+        return {
+            "total": total,
+            "non_embedding": total - emb,
+            "cell_pool": sum(p.numel() for p in groups["cell_pool"]),
+            "circuit_router": sum(p.numel() for p in groups["circuit_router"]),
+            "active_cells_per_token_per_layer": self.cfg.n_rounds * self.cfg.k_grp * self.cfg.circuit_size
+            if self.cfg.come_layers else 0,
+        }

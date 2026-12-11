@@ -1,0 +1,90 @@
+{
+  "params::dense (Std-Transformer)": {
+    "total": "123.55M",
+    "non_embedding": "84.95M",
+    "cell_pool": 0,
+    "circuit_router": 0,
+    "active_cells_per_token_per_layer": 0
+  },
+  "params::dyn_coe layers [4,8]": {
+    "total": "190.89M",
+    "non_embedding": "152.29M",
+    "cell_pool": "75.50M",
+    "circuit_router": "0.10M",
+    "active_cells_per_token_per_layer": 1024
+  },
+  "params::dyn_coe layers [1,3,5,7,9,11]": {
+    "total": "325.57M",
+    "non_embedding": "286.97M",
+    "cell_pool": "226.49M",
+    "circuit_router": "0.29M",
+    "active_cells_per_token_per_layer": 1024
+  },
+  "full_size_fwd_bwd": {
+    "loss": 11.0123,
+    "lb": 1.5509,
+    "grad_norms": {
+      "backbone": 27.95387,
+      "circuit_router": 0.05032,
+      "cell_pool": 1.11436
+    },
+    "fwd_bwd_seconds_cpu": 8.9
+  },
+  "regroup_invariants": {
+    "membership_churn_rate": 0.96923828125,
+    "circuit_overlap_jaccard": 0.003588633146136999,
+    "circuit_overlap_jaccard_adj": 0.004176185932010412,
+    "circuit_overlap_jaccard_max": 0.02297702245414257,
+    "cell_coverage_frac": 0.945068359375,
+    "cell_max_overlap": 4
+  },
+  "small_training": {
+    "loss_first": 6.2628,
+    "loss_last": 1.4424,
+    "val": {
+      "step": 399,
+      "val_loss": 1.4391107439994812,
+      "val_ppl": 4.2169442062333395,
+      "val_loss_swapped_rounds": 1.451294207572937,
+      "swap_penalty": 0.012183463573455677
+    },
+    "churn_by_regroup": [
+      0.8071,
+      0.6865,
+      0.6377,
+      0.6406,
+      0.6318,
+      0.5825
+    ],
+    "final_structure": {
+      "circuit_overlap_jaccard": 0.015388986095786095,
+      "cell_coverage_frac": 0.81494140625,
+      "router_usage_entropy": [
+        0.9923,
+        0.9936
+      ],
+      "cross_round_asymmetry": 0.9386106133460999
+    }
+  },
+  "arm::dyn_flat": {
+    "loss_first": 6.2644,
+    "loss_last": 2.452,
+    "rounds": 1,
+    "k_grp": 2,
+    "params": 1340544
+  },
+  "arm::coe_fixed": {
+    "loss_first": 6.2628,
+    "loss_last": 2.3815,
+    "rounds": 2,
+    "k_grp": 1,
+    "params": 1344640
+  },
+  "arm::dense": {
+    "loss_first": 6.276,
+    "loss_last": 2.4979,
+    "rounds": 2,
+    "k_grp": 1,
+    "params": 722048
+  }
+}

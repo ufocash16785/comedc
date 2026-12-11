@@ -1,0 +1,40 @@
+== 1. parameter counts (full size) ==
+dense (Std-Transformer)          total 123.55M  non-emb 84.95M  cell pool 0.00M  routers 0  active cells/token/layer 0
+dyn_coe layers [4,8]             total 190.89M  non-emb 152.29M  cell pool 75.50M  routers 98304  active cells/token/layer 1024
+dyn_coe layers [1,3,5,7,9,11]    total 325.57M  non-emb 286.97M  cell pool 226.49M  routers 294912  active cells/token/layer 1024
+
+== 2. full-size dyn_coe forward/backward (B=2, T=64, CPU) ==
+U/W_gate/V: (16384, 768)  M: (32, 512)  A: (32, 16384)  routers: [(768, 32), (768, 32)]
+init std  U 0.03609  W_gate 0.03608  V 0.001127  (spec: 1/sqrt(d)=0.03608, 1/sqrt(C*k*m*d)=0.001128)
+logits (2, 64, 50257)  loss 11.0123 (ln V = 10.8249)  lb 1.5509  fwd+bwd 8.9s
+grad norms: {'backbone': 27.95387, 'circuit_router': 0.05032, 'cell_pool': 1.11436}
+cells with gradient: 15872 / members 16384
+A entries observed after 1 step: 61865 / 524288
+
+== 3. regroup invariants (full-size layer, random affinities) ==
+regroup: {'membership_churn_rate': 0.96923828125} {'circuit_overlap_jaccard': 0.003588633146136999, 'circuit_overlap_jaccard_adj': 0.004176185932010412, 'circuit_overlap_jaccard_max': 0.02297702245414257, 'cell_coverage_frac': 0.945068359375, 'cell_max_overlap': 4}
+
+== 4. small dyn_coe training on synthetic Markov data (optimal loss ln 4 = 1.386) ==
+[params] {'total': 1344640, 'non_embedding': 1279104, 'cell_pool': 786432, 'circuit_router': 8192, 'active_cells_per_token_per_layer': 128}
+step     0 [A] loss 6.2628 lb 1.0050 gn(bb/rt/cell) 1.127/0.017/0.212 clip 0.872 jac 0.000 cov 1.000 tok/s 7948
+step    40 [A] loss 3.0103 lb 1.0168 gn(bb/rt/cell) 0.695/0.080/0.349 clip 1.000 jac 0.003 cov 0.955 churn 0.807 tok/s 10252
+step    80 [A] loss 1.8212 lb 1.0125 gn(bb/rt/cell) 0.713/0.085/0.421 clip 1.000 jac 0.005 cov 0.922 churn 0.687 tok/s 10256
+step   120 [A] loss 1.7036 lb 1.0117 gn(bb/rt/cell) 0.673/0.064/0.386 clip 1.000 jac 0.008 cov 0.884 churn 0.638 tok/s 10683
+step   160 [A] loss 1.6537 lb 1.0085 gn(bb/rt/cell) 0.658/0.060/0.377 clip 1.000 jac 0.012 cov 0.847 churn 0.641 tok/s 11314
+step   200 [A] loss 1.5716 lb 1.0084 gn(bb/rt/cell) 0.611/0.046/0.371 clip 1.000 jac 0.014 cov 0.833 churn 0.632 tok/s 10847
+[eval] {'step': 200, 'val_loss': 1.5697209715843201, 'val_ppl': 4.805307189442797, 'val_loss_swapped_rounds': 1.5818346738815308, 'swap_penalty': 0.012113702297210649}
+step   240 [A] loss 1.5731 lb 1.0067 gn(bb/rt/cell) 0.602/0.049/0.390 clip 1.000 jac 0.015 cov 0.815 churn 0.583 tok/s 10058
+step   280 [B] loss 1.5214 lb 1.0081 gn(bb/rt/cell) 0.584/0.035/0.380 clip 1.000 jac 0.015 cov 0.815 tok/s 11800
+step   320 [B] loss 1.4790 lb 1.0076 gn(bb/rt/cell) 0.592/0.028/0.377 clip 1.000 jac 0.015 cov 0.815 tok/s 13795
+step   360 [B] loss 1.4505 lb 1.0059 gn(bb/rt/cell) 0.539/0.028/0.346 clip 1.000 jac 0.015 cov 0.815 tok/s 14203
+step   399 [B] loss 1.4424 lb 1.0042 gn(bb/rt/cell) 0.576/0.030/0.343 clip 1.000 jac 0.015 cov 0.815 tok/s 14038
+[eval] {'step': 399, 'val_loss': 1.4391107439994812, 'val_ppl': 4.2169442062333395, 'val_loss_swapped_rounds': 1.451294207572937, 'swap_penalty': 0.012183463573455677}
+train loss 6.263 -> 1.442; final val 1.439
+churn per regroup: [0.8071, 0.6865, 0.6377, 0.6406, 0.6318, 0.5825]
+
+== 5. control arms, 60 steps each ==
+dyn_flat {'loss_first': 6.2644, 'loss_last': 2.452, 'rounds': 1, 'k_grp': 2, 'params': 1340544}
+coe_fixed {'loss_first': 6.2628, 'loss_last': 2.3815, 'rounds': 2, 'k_grp': 1, 'params': 1344640}
+dense {'loss_first': 6.276, 'loss_last': 2.4979, 'rounds': 2, 'k_grp': 1, 'params': 722048}
+
+ALL SMOKE CHECKS PASSED

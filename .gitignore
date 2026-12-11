@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+# training outputs and data
+runs/
+data/
+exp/
+*.bin
+*.pt
+*.pth
+*.ckpt
