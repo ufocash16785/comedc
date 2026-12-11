@@ -56,6 +56,12 @@ class ModelConfig:
     # "dense_iso" : Std-Transformer, Iso-Active-Compute: dense SwiGLU of width C*k*m + d_shared = 1280
     #               (= active width of one CoME layer). dense_iso_scope="all": all 12 layers 1280 (default);
     #               "come_layers": only the come_layers 1280, the other layers 2048
+    # Variants (2026-12-11 plan, Step 3); all C=2, top-1 circuit per round, 1024 active cells per layer:
+    # "dyn_coe_ucb"   : dyn_coe + UCB exploration bonus for idle cells at regroup (GroupingConfig.ucb_*)
+    # "unipool_coe"   : one cell pool (unipool_n_cells) shared by all come_layers; each layer keeps its own
+    #                   M, A, routers and shared expert
+    # "dyn_coe_gated" : circuits hold gated_member_size (768) cells; a light per-token gate keeps the top
+    #                   circuit_size (512) of them -> same 512 active cells per round
     # "peer_free" : PEER-CoE-Free          C=2, each token freely picks K_t=512 single cells per round
     #                                      (PEER product-key retrieval, no circuits, no regrouping)
     arm: str = "dyn_coe"
@@ -71,6 +77,16 @@ class ModelConfig:
     peer_token_chunk: int = 512      # DEFAULT  tokens per gather chunk (recomputed in backward to bound memory)
     d_ff_iso: Optional[int] = None   # dense_iso width; None -> n_rounds * k_grp * circuit_size + d_shared
     dense_iso_scope: str = "all"     # DEFAULT  "all" | "come_layers"
+    # ---- variants ----
+    unipool_n_cells: int = 32768     # USER PLAN  shared pool size for unipool_coe (32768 or 16384)
+    gated_member_size: Optional[int] = None   # dyn_coe_gated circuit capacity; None -> 1.5 * circuit_size (768)
+    gated_key_dim: int = 32          # DEFAULT  gate = (x Q) . k_i, Q in R^{d x r}, one key k_i in R^r per cell
+
+    def member_size(self):
+        """Cells per circuit in M (= circuit_size except for dyn_coe_gated)."""
+        if self.arm == "dyn_coe_gated":
+            return self.gated_member_size or (self.circuit_size * 3) // 2
+        return self.circuit_size
 
     def iso_width(self):
         return self.d_ff_iso or (self.n_rounds * self.k_grp * self.circuit_size + self.d_shared)
@@ -78,7 +94,7 @@ class ModelConfig:
     def apply_arm(self):
         if self.arm == "dyn_flat":
             self.n_rounds, self.k_grp = 1, 2
-        elif self.arm in ("dyn_coe", "coe_fixed"):
+        elif self.arm in ("dyn_coe", "coe_fixed", "dyn_coe_ucb", "unipool_coe", "dyn_coe_gated"):
             self.n_rounds, self.k_grp = 2, 1
         elif self.arm == "peer_free":
             self.n_rounds, self.k_grp = 2, 1
@@ -116,6 +132,11 @@ class GroupingConfig:
     stats_candidates: int = 1024     # DEFAULT  random non-member candidate cells scored per layer per stats step
     stats_tokens_per_circuit: int = 64   # DEFAULT  token subsample per circuit for candidate scoring
     init_disjoint: bool = True       # DEFAULT  initial M: disjoint random slices of a random permutation
+    #   (when G*m > N, consecutive wrapped slices: each cell in floor or ceil of G*m/N circuits)
+    # dyn_coe_ucb: score += ucb_explore_coef * sqrt(log(regroup_count + 2) * idle) * scale, where idle counts
+    # the regroups a cell has spent outside every circuit (0 right after it is picked).
+    ucb_explore_coef: float = 0.5    # USER PLAN
+    ucb_share_penalty: Optional[float] = 0.3   # USER PLAN  share_penalty used by dyn_coe_ucb (None -> share_penalty)
 
 
 @dataclass

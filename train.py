@@ -5,6 +5,7 @@ Usage (4090, first throughput check on layers [4, 8]):
 Full run:
     python train.py --train_bin data/train.bin --val_bin data/val.bin
 Control arms:  --arm dyn_flat | coe_fixed | peer_free | dense | dense_iso
+Variants:      --arm dyn_coe_ucb | unipool_coe | dyn_coe_gated
 """
 import argparse
 import json
@@ -66,7 +67,7 @@ def build_optimizer(model, tc: TrainConfig, cell_pool_wd: float):
     groups = model.param_groups()
     decay, no_decay = [], []
     for p in groups["backbone"] + groups["circuit_router"]:
-        (decay if p.dim() >= 2 else no_decay).append(p)
+        (decay if p.dim() >= 2 and not getattr(p, "no_weight_decay", False) else no_decay).append(p)
     param_groups = [
         {"params": decay, "weight_decay": tc.weight_decay},
         {"params": no_decay, "weight_decay": 0.0},
@@ -104,6 +105,7 @@ def structure_summary(model):
         return {}
     out = {k: float(np.mean([p[k] for p in per])) for k in per[0]}
     out["per_layer_coverage"] = [round(p["cell_coverage_frac"], 4) for p in per]
+    out.update(model.cross_layer_metrics())
     return out
 
 
@@ -139,7 +141,8 @@ def train(mc: ModelConfig, gc: GroupingConfig, tc: TrainConfig, cell_pool_wd=0.0
         print(f"[params] {pc}")
 
     phase_b_start = int(gc.phase_a_frac * tc.total_steps)
-    regroup_enabled = mc.arm in ("dyn_coe", "dyn_flat") and len(model.come_modules()) > 0
+    regroup_enabled = mc.arm in ("dyn_coe", "dyn_flat", "dyn_coe_ucb", "unipool_coe", "dyn_coe_gated") \
+        and len(model.come_modules()) > 0
     history = []
     t0 = time.time()
     tokens_since = 0
@@ -244,7 +247,8 @@ def train(mc: ModelConfig, gc: GroupingConfig, tc: TrainConfig, cell_pool_wd=0.0
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arm", default="dyn_coe", choices=["dyn_coe", "dyn_flat", "coe_fixed", "peer_free", "dense", "dense_iso"])
+    ap.add_argument("--arm", default="dyn_coe", choices=["dyn_coe", "dyn_flat", "coe_fixed", "peer_free", "dense", "dense_iso",
+                                                    "dyn_coe_ucb", "unipool_coe", "dyn_coe_gated"])
     ap.add_argument("--come_layers", default=None, help="comma list, e.g. 4,8")
     ap.add_argument("--n_circuits", type=int, default=None)
     ap.add_argument("--train_bin", default=None)

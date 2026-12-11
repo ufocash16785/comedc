@@ -83,20 +83,37 @@ class SwiGLU(nn.Module):
 class DynamicCircuitFFN(nn.Module):
     """Overlapping-circuit cell pool with C-round CoE relay. Replaces the FFN of one block."""
 
-    def __init__(self, cfg: ModelConfig, gcfg: GroupingConfig):
+    def __init__(self, cfg: ModelConfig, gcfg: GroupingConfig, pool=None):
         super().__init__()
-        N, d, G, m, C, k = cfg.n_cells, cfg.d_model, cfg.n_circuits, cfg.circuit_size, cfg.n_rounds, cfg.k_grp
-        assert m <= N and k <= G
+        N = pool.N if pool is not None else cfg.n_cells
+        d, G, C, k = cfg.d_model, cfg.n_circuits, cfg.n_rounds, cfg.k_grp
+        m = cfg.member_size()                     # cells per circuit in M
+        self.m_active = cfg.circuit_size          # cells per selected circuit that compute (512)
+        assert m <= N and k <= G and self.m_active <= m
         assert G * m <= N * gcfg.max_overlap, "G*m slots cannot fit under the overlap cap r_max"
         self.N, self.d, self.G, self.m, self.C, self.k = N, d, G, m, C, k
         self.gcfg = gcfg
+        self.gated = cfg.arm == "dyn_coe_gated"
+        self.ucb = cfg.arm == "dyn_coe_ucb"
 
         # cell pool: row i of U / W_gate / V is cell i  (d_cell = 1)
-        self.U = nn.Parameter(torch.empty(N, d))
-        self.W_gate = nn.Parameter(torch.empty(N, d))
-        self.V = nn.Parameter(torch.empty(N, d))
-        for p in (self.U, self.W_gate, self.V):
-            p.is_cell_pool = True
+        if pool is None:
+            self.U = nn.Parameter(torch.empty(N, d))
+            self.W_gate = nn.Parameter(torch.empty(N, d))
+            self.V = nn.Parameter(torch.empty(N, d))
+            for p in (self.U, self.W_gate, self.V):
+                p.is_cell_pool = True
+        self._pool = [pool]          # plain list: the shared pool is registered once, on the model
+        if self.gated:
+            r = cfg.gated_key_dim
+            self.gate_query = nn.Parameter(torch.empty(d, r))
+            self.cell_keys = nn.Parameter(torch.empty(N, r))
+            for p in (self.gate_query, self.cell_keys):
+                p.is_router = True
+            self.cell_keys.no_weight_decay = True    # idle cells get no gradient; do not shrink their keys
+        if self.ucb:
+            self.register_buffer("idle", torch.zeros(N))                  # regroups spent outside every circuit
+            self.register_buffer("regroup_count", torch.zeros((), dtype=torch.long))
         # C independent circuit routers R_t in R^{d x G}
         self.routers = nn.ParameterList([nn.Parameter(torch.empty(d, G)) for _ in range(C)])
         for r in self.routers:
@@ -114,6 +131,8 @@ class DynamicCircuitFFN(nn.Module):
 
         self.collect_stats = False   # turned on by the trainer on stats steps
         self.swap_rounds = False     # eval-only ablation: apply routers in reverse order (spec 4, gate 2)
+        self.record_routing = False  # continual.py: keep this forward's input and routing
+        self.last_routing, self.last_input = [], None
         self.cfg = cfg
         if cfg.circuit_gate_mult is not None:
             self.gate_mult = float(cfg.circuit_gate_mult)
@@ -121,22 +140,43 @@ class DynamicCircuitFFN(nn.Module):
             self.gate_mult = float(G) if cfg.gate_scale_by_g else 1.0
         self.last_impl = None        # "batched" or "loop": what the last forward used
 
+    def _cell(self, name):
+        p = self._parameters.get(name)
+        return p if p is not None else getattr(self._pool[0], name)
+
+    U = property(lambda self: self._cell("U"))
+    W_gate = property(lambda self: self._cell("W_gate"))
+    V = property(lambda self: self._cell("V"))
+
     # ---- init (spec 3.1) ----
+    @staticmethod
+    def cell_init_std(cfg):
+        """(std of U and W_gate, std of V). V uses the ACTIVE cells per round (m_active = circuit_size)."""
+        a_uw = 1.0 / math.sqrt(cfg.d_model)
+        a_v = 1.0 / math.sqrt(cfg.n_rounds * cfg.k_grp * cfg.circuit_size * cfg.d_model)
+        if cfg.init_arg_is_variance:
+            a_uw, a_v = math.sqrt(a_uw), math.sqrt(a_v)
+        return a_uw, a_v
+
     @torch.no_grad()
     def reset_parameters(self, generator=None):
         cfg = self.cfg
-        a_uw = 1.0 / math.sqrt(self.d)
-        a_v = 1.0 / math.sqrt(self.C * self.k * self.m * self.d)
-        if cfg.init_arg_is_variance:
-            a_uw, a_v = math.sqrt(a_uw), math.sqrt(a_v)
-        self.U.normal_(0.0, a_uw, generator=generator)
-        self.W_gate.normal_(0.0, a_uw, generator=generator)
-        self.V.normal_(0.0, a_v, generator=generator)   # NOT zero: no double-zero deadlock
+        if self._pool[0] is None:                        # a shared pool is initialised once by the model
+            a_uw, a_v = self.cell_init_std(cfg)
+            self.U.normal_(0.0, a_uw, generator=generator)
+            self.W_gate.normal_(0.0, a_uw, generator=generator)
+            self.V.normal_(0.0, a_v, generator=generator)   # NOT zero: no double-zero deadlock
         for r in self.routers:                           # independent random init per round
             r.normal_(0.0, cfg.router_init_std, generator=generator)
+        if self.gated:
+            self.gate_query.normal_(0.0, cfg.router_init_std, generator=generator)
+            self.cell_keys.normal_(0.0, 1.0 / math.sqrt(cfg.gated_key_dim), generator=generator)
+        if self.ucb:
+            self.idle.zero_(); self.regroup_count.zero_()
         if self.gcfg.init_disjoint:
-            perm = torch.randperm(self.N, generator=generator)[: self.G * self.m]
-            self.M.copy_(perm.view(self.G, self.m).sort(dim=1).values)
+            perm = torch.randperm(self.N, generator=generator)
+            idx = (torch.arange(self.G * self.m) % self.N).view(self.G, self.m)   # wraps when G*m > N
+            self.M.copy_(perm[idx].sort(dim=1).values)
         else:
             self.M.copy_(torch.stack([torch.randperm(self.N, generator=generator)[: self.m]
                                       for _ in range(self.G)]).sort(dim=1).values)
@@ -159,6 +199,9 @@ class DynamicCircuitFFN(nn.Module):
         x = x0f
         lb_total = x0f.new_zeros((), dtype=torch.float32)
         order = list(range(C))[::-1] if self.swap_rounds else list(range(C))
+        if self.record_routing:
+            self.last_routing = []           # [n, k] circuit ids per round (continual.py)
+            self.last_input = x0f.detach()
         top1_per_round = []
         for t in order:
             R = self.routers[t]
@@ -166,6 +209,8 @@ class DynamicCircuitFFN(nn.Module):
                 probs = torch.softmax(x.float() @ R.float(), dim=-1)      # [n, G] fp32
             topv, topi = probs.topk(k, dim=-1)                              # [n, k]
             top1_per_round.append(topi[:, 0])
+            if self.record_routing:
+                self.last_routing.append(topi.detach())
 
             # load-balance loss for this round (Switch-style): G * sum_g f_g * P_g
             counts = torch.bincount(topi.reshape(-1), minlength=G).float()
@@ -204,7 +249,8 @@ class DynamicCircuitFFN(nn.Module):
             rank = torch.arange(n_slots, device=x.device) - starts[circ_sorted]      # slot inside its circuit
             Xp = x.new_zeros(G, cap, d).index_put((circ_sorted, rank), x[tok_sorted])   # [G, cap, d], zero-padded
             h = F.silu(torch.bmm(Xp, Wg.transpose(1, 2))) * torch.bmm(Xp, Ug.transpose(1, 2))   # [G, cap, m]
-            out = torch.bmm(h, Vg)[circ_sorted, rank]                                 # [n_slots, d]
+            hg = h * self._cell_gate(Xp, self.cell_keys[self.M]) if self.gated else h
+            out = torch.bmm(hg, Vg)[circ_sorted, rank]                                # [n_slots, d]
             delta.index_add_(0, tok_sorted, (out * w_sorted[:, None].to(out.dtype)).to(delta.dtype))
             if stats:
                 self._collect_batched(Xp.detach(), h.detach(), counts)
@@ -219,12 +265,23 @@ class DynamicCircuitFFN(nn.Module):
             toks = tok_sorted[start:end]
             xs = x[toks]                                                # [n_g, d]
             h = F.silu(xs @ Wg[g].t()) * (xs @ Ug[g].t())               # [n_g, m]
-            out = h @ Vg[g]                                             # [n_g, d]
+            hg = h * self._cell_gate(xs, self.cell_keys[self.M[g]]) if self.gated else h
+            out = hg @ Vg[g]                                            # [n_g, d]
             delta.index_add_(0, toks, (out * w_sorted[start:end, None].to(out.dtype)).to(delta.dtype))
             if stats:
                 self._collect(g, xs.detach(), h.detach())
             start = end
         return delta
+
+    def _cell_gate(self, xs, keys):
+        """dyn_coe_gated: per-token weights over the circuit's m member cells. Only the top m_active cells
+        get a non-zero weight m_active * softmax(score) (fp32, mean 1 like PEER); the others get 0.
+        xs [..., n, d], keys [..., m, r] -> [..., n, m]."""
+        with torch.autocast(device_type=xs.device.type, enabled=False):
+            score = (xs.float() @ self.gate_query.float()) @ keys.float().transpose(-1, -2)
+            top = score.topk(self.m_active, dim=-1)
+            w = torch.zeros_like(score).scatter(-1, top.indices, torch.softmax(top.values, -1) * self.m_active)
+        return w.to(xs.dtype)
 
     @torch.no_grad()
     def _collect_batched(self, Xp, h, counts):
@@ -305,9 +362,15 @@ class DynamicCircuitFFN(nn.Module):
     def regroup(self, generator=None, progress=0.0):
         G, m, N = self.G, self.m, self.N
         sp = self.share_penalty_at(progress)
+        if self.ucb and self.gcfg.ucb_share_penalty is not None:
+            sp = self.gcfg.ucb_share_penalty
         rmax, pen, chunk = self.gcfg.max_overlap, self.gcfg.overlap_penalty, self.gcfg.assign_chunk
         score = self.affinity()
         scale = score.clamp_min(0).mean().clamp_min(1e-8)
+        if self.ucb:      # exploration bonus for cells that sat outside every circuit
+            bonus = self.gcfg.ucb_explore_coef * torch.sqrt(
+                math.log(float(self.regroup_count) + 2) * self.idle) * scale
+            score = score + bonus[None, :]
         counts = torch.zeros(N, device=score.device)
         taken = torch.zeros(G, N, dtype=torch.bool, device=score.device)
         filled = [0] * G
@@ -336,7 +399,13 @@ class DynamicCircuitFFN(nn.Module):
         old_M = self.M.clone()
         churn = self._churn(old_M, new_M)
         self.M.copy_(new_M)
-        return {"membership_churn_rate": churn, "share_penalty": sp}
+        out = {"membership_churn_rate": churn, "share_penalty": sp}
+        if self.ucb:
+            member = taken.any(0)
+            self.idle.add_(1).masked_fill_(member, 0)
+            self.regroup_count += 1
+            out["ucb_idle_cells"] = int((~member).sum())
+        return out
 
     def _churn(self, old_M, new_M):
         G, N = self.G, self.N
@@ -536,8 +605,21 @@ class PeerFreeFFN(nn.Module):
 
 
 # --------------------------------------------------------------------------- model
+class SharedCellPool(nn.Module):
+    """unipool_coe: one U / W_gate / V pool used by every CoME layer (each layer keeps its own M, A, routers)."""
+
+    def __init__(self, n_cells, d):
+        super().__init__()
+        self.N = n_cells
+        self.U = nn.Parameter(torch.empty(n_cells, d))
+        self.W_gate = nn.Parameter(torch.empty(n_cells, d))
+        self.V = nn.Parameter(torch.empty(n_cells, d))
+        for p in (self.U, self.W_gate, self.V):
+            p.is_cell_pool = True
+
+
 class Block(nn.Module):
-    def __init__(self, cfg: ModelConfig, gcfg: GroupingConfig, use_come: bool):
+    def __init__(self, cfg: ModelConfig, gcfg: GroupingConfig, use_come: bool, pool=None):
         super().__init__()
         self.norm1 = RMSNorm(cfg.d_model, cfg.norm_eps)
         self.attn = Attention(cfg)
@@ -550,7 +632,7 @@ class Block(nn.Module):
         elif cfg.arm == "peer_free":
             self.ffn = PeerFreeFFN(cfg, gcfg)
         else:
-            self.ffn = DynamicCircuitFFN(cfg, gcfg)
+            self.ffn = DynamicCircuitFFN(cfg, gcfg, pool=pool)
 
     def forward(self, h, cos, sin):
         h = h + self.attn(self.norm1(h), cos, sin)
@@ -565,8 +647,10 @@ class CoMEv2(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.embed = nn.Embedding(cfg.vocab_size, cfg.d_model)
+        self.cell_pool = SharedCellPool(cfg.unipool_n_cells, cfg.d_model) \
+            if cfg.arm == "unipool_coe" and cfg.come_layers else None
         self.blocks = nn.ModuleList(
-            [Block(cfg, gcfg, i in set(cfg.come_layers)) for i in range(cfg.n_layer)])
+            [Block(cfg, gcfg, i in set(cfg.come_layers), self.cell_pool) for i in range(cfg.n_layer)])
         self.norm_f = RMSNorm(cfg.d_model, cfg.norm_eps)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
         if cfg.tie_embeddings:
@@ -586,8 +670,34 @@ class CoMEv2(nn.Module):
                 mod.weight.normal_(0.0, res_std if getattr(mod, "is_residual_out", False) else std, generator=gen)
             elif isinstance(mod, nn.Embedding):
                 mod.weight.normal_(0.0, std, generator=gen)
+        if self.cell_pool is not None:
+            a_uw, a_v = DynamicCircuitFFN.cell_init_std(self.cfg)
+            self.cell_pool.U.normal_(0.0, a_uw, generator=gen)
+            self.cell_pool.W_gate.normal_(0.0, a_uw, generator=gen)
+            self.cell_pool.V.normal_(0.0, a_v, generator=gen)
         for m_ in self.come_modules():
             m_.reset_parameters(gen)
+
+    @torch.no_grad()
+    def cross_layer_metrics(self):
+        """unipool_coe: how different the layers' circuit tables are (all layers index the same pool)."""
+        mods = self.come_modules()
+        if self.cell_pool is None or len(mods) < 2:
+            return {}
+        N = self.cell_pool.N
+        cover = [torch.zeros(N, dtype=torch.bool).scatter_(0, m.M.reshape(-1).cpu(), True) for m in mods]
+        Bs = [torch.zeros(m.G, N).scatter_(1, m.M.cpu(), 1.0) for m in mods]
+        set_j, best_j = [], []
+        for a in range(len(mods)):
+            for b in range(a + 1, len(mods)):
+                set_j.append(float((cover[a] & cover[b]).sum() / (cover[a] | cover[b]).sum()))
+                inter = Bs[a] @ Bs[b].t()
+                jac = inter / (mods[a].m + mods[b].m - inter)
+                best_j.append(float(jac.max(1).values.mean()))
+        union = torch.stack(cover).any(0)
+        return {"xlayer_cell_set_jaccard": sum(set_j) / len(set_j),
+                "xlayer_circuit_best_match_jaccard": sum(best_j) / len(best_j),
+                "unipool_union_coverage": float(union.float().mean())}
 
     def come_modules(self):
         return [b.ffn for b in self.blocks if b.use_come]
