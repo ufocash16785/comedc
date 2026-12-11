@@ -42,14 +42,29 @@ class ModelConfig:
     # "dyn_flat"  : DynCircuit-Flat        C=1, top-2, overlapping, regrouped
     # "coe_fixed" : CoE-Coarse-Fixed       C=2, top-1, disjoint, never regrouped
     # "dense"     : Std-Transformer        all layers dense FFN
-    # (PEER-CoE-Free is not implemented here.)
+    # "peer_free" : PEER-CoE-Free          C=2, each token freely picks K_t=512 single cells per round
+    #                                      (PEER product-key retrieval, no circuits, no regrouping)
     arm: str = "dyn_coe"
+
+    # ---- PEER-CoE-Free control (spec 4: "free pick of K_t = 512 single cells, no circuit grouping") ----
+    # K_t = peer_heads * peer_topk must equal k_grp * circuit_size (Iso-Active-Compute: 512 cells / round).
+    peer_heads: int = 8              # DEFAULT  retrieval heads (PEER multi-head); heads share the product keys
+    peer_topk: int = 64              # DEFAULT  cells per head per round -> 8 * 64 = 512 = K_t (SPEC)
+    peer_key_dim: int = 32           # DEFAULT  query/key width per head, split into two halves of 16 (product keys)
+    peer_key_init_std: Optional[float] = None   # DEFAULT  None -> 1/sqrt(peer_key_dim/2); queries use router_init_std
+    # Cell weights = peer_gate_scale * peer_topk * softmax(top-k scores) per head (fp32) -> mean weight 1 per cell.
+    peer_gate_scale: float = 1.0     # DEFAULT
+    peer_token_chunk: int = 512      # DEFAULT  tokens per gather chunk (recomputed in backward to bound memory)
 
     def apply_arm(self):
         if self.arm == "dyn_flat":
             self.n_rounds, self.k_grp = 1, 2
         elif self.arm in ("dyn_coe", "coe_fixed"):
             self.n_rounds, self.k_grp = 2, 1
+        elif self.arm == "peer_free":
+            self.n_rounds, self.k_grp = 2, 1
+            assert self.peer_heads * self.peer_topk == self.k_grp * self.circuit_size, \
+                "PEER-CoE-Free must pick the same number of cells per round as one circuit (Iso-Active-Compute)"
         elif self.arm == "dense":
             self.come_layers = []
         else:

@@ -4,7 +4,7 @@ Usage (4090, first throughput check on layers [4, 8]):
     python train.py --come_layers 4,8 --train_bin data/train.bin --val_bin data/val.bin
 Full run:
     python train.py --train_bin data/train.bin --val_bin data/val.bin
-Control arms:  --arm dyn_flat | coe_fixed | dense
+Control arms:  --arm dyn_flat | coe_fixed | peer_free | dense
 """
 import argparse
 import json
@@ -139,7 +139,7 @@ def train(mc: ModelConfig, gc: GroupingConfig, tc: TrainConfig, cell_pool_wd=0.0
         print(f"[params] {pc}")
 
     phase_b_start = int(gc.phase_a_frac * tc.total_steps)
-    regroup_enabled = mc.arm != "coe_fixed" and len(mc.come_layers) > 0
+    regroup_enabled = mc.arm not in ("coe_fixed", "peer_free") and len(mc.come_layers) > 0
     history = []
     t0 = time.time()
     tokens_since = 0
@@ -212,8 +212,10 @@ def train(mc: ModelConfig, gc: GroupingConfig, tc: TrainConfig, cell_pool_wd=0.0
                 msg = (f"step {step:5d} [{rec['phase']}] loss {loss_acc:.4f} lb {lb_acc:.4f} "
                        f"gn(bb/rt/cell) {gn['backbone_grad_norm']:.3f}/{gn['circuit_router_grad_norm']:.3f}/"
                        f"{gn['cell_pool_grad_norm']:.3f} clip {clip_scale:.3f}")
+                if "circuit_overlap_jaccard" in rec:
+                    msg += f" jac {rec['circuit_overlap_jaccard']:.3f}"
                 if "cell_coverage_frac" in rec:
-                    msg += f" jac {rec['circuit_overlap_jaccard']:.3f} cov {rec['cell_coverage_frac']:.3f}"
+                    msg += f" cov {rec['cell_coverage_frac']:.3f}"
                 if regroup_info:
                     msg += f" churn {regroup_info['membership_churn_rate']:.3f}"
                 msg += f" tok/s {rec['tokens_per_s']:.0f}"
@@ -240,7 +242,7 @@ def train(mc: ModelConfig, gc: GroupingConfig, tc: TrainConfig, cell_pool_wd=0.0
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arm", default="dyn_coe", choices=["dyn_coe", "dyn_flat", "coe_fixed", "dense"])
+    ap.add_argument("--arm", default="dyn_coe", choices=["dyn_coe", "dyn_flat", "coe_fixed", "peer_free", "dense"])
     ap.add_argument("--come_layers", default=None, help="comma list, e.g. 4,8")
     ap.add_argument("--n_circuits", type=int, default=None)
     ap.add_argument("--train_bin", default=None)

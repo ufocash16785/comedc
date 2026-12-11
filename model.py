@@ -10,11 +10,14 @@ Spec sections implemented here:
        overlapping top-m regrouping with a max-overlap cap r_max.
   3.1  Init: U, W_gate ~ N(0, 1/sqrt(d)), V ~ N(0, 1/sqrt(C*k*m*d)); routers independent.
   3.2  Per-round load-balance loss; structural metrics (Jaccard overlap, coverage, churn).
+  4    PEER-CoE-Free control (PeerFreeFFN): same cell pool and relay, but each token freely picks
+       K_t = 512 single cells per round by PEER product-key retrieval (no circuits, no regrouping).
 """
 import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from config import ModelConfig, GroupingConfig
 
@@ -316,6 +319,161 @@ class DynamicCircuitFFN(nn.Module):
         return out
 
 
+# --------------------------------------------------------------------------- PEER-CoE-Free control
+class PeerFreeFFN(nn.Module):
+    """PEER-CoE-Free (spec 4 control): the same cell pool (U, W_gate, V in R^{N x d}, d_cell = 1) and the
+    same C-round relay, but no circuits. In round t every token freely picks K_t = H * k single cells
+    with PEER product-key retrieval (H heads, top-k each, keys shared by the heads):
+
+        q_h = Q_t,h^T x^(t-1),  score(i=(a,b)) = q_h[:d/2] . K1_t[a] + q_h[d/2:] . K2_t[b]   (N = n_sub^2)
+        x^(t) = x^(t-1) + 1/sqrt(C) * sum_h sum_{i in top-k_h} w_{h,i} * SiLU(x.w_gate_i) (x.u_i) v_i
+        w_h = gate_scale * k * softmax_fp32(top-k scores of head h)
+        y = x^(C) + E_shared(x^(0))
+
+    This is the per-token gather the spec contrasts with circuit packing (gate 3: throughput)."""
+
+    def __init__(self, cfg: ModelConfig, gcfg: GroupingConfig):
+        super().__init__()
+        N, d, C = cfg.n_cells, cfg.d_model, cfg.n_rounds
+        H, k, dk = cfg.peer_heads, cfg.peer_topk, cfg.peer_key_dim
+        n_sub = int(round(math.sqrt(N)))
+        assert n_sub * n_sub == N, "product keys need N to be a perfect square (16,384 = 128^2)"
+        assert k <= n_sub and dk % 2 == 0
+        self.N, self.d, self.C, self.H, self.k, self.dk, self.n_sub = N, d, C, H, k, dk, n_sub
+        self.K_t = H * k
+        self.gcfg = gcfg
+        self.cfg = cfg
+
+        self.U = nn.Parameter(torch.empty(N, d))
+        self.W_gate = nn.Parameter(torch.empty(N, d))
+        self.V = nn.Parameter(torch.empty(N, d))
+        for p in (self.U, self.W_gate, self.V):
+            p.is_cell_pool = True
+        # C independent retrieval routers: query projection + two sub-key tables per round
+        self.queries = nn.ParameterList([nn.Parameter(torch.empty(d, H * dk)) for _ in range(C)])
+        self.keys1 = nn.ParameterList([nn.Parameter(torch.empty(n_sub, dk // 2)) for _ in range(C)])
+        self.keys2 = nn.ParameterList([nn.Parameter(torch.empty(n_sub, dk // 2)) for _ in range(C)])
+        for p in list(self.queries) + list(self.keys1) + list(self.keys2):
+            p.is_router = True
+        self.shared = SwiGLU(d, cfg.d_shared)
+
+        self.register_buffer("_usage", torch.zeros(C, N), persistent=False)       # picks per cell, log window
+        self.register_buffer("_ever", torch.zeros(N, dtype=torch.bool), persistent=False)
+        self.collect_stats = False   # no co-activation statistics: there is nothing to regroup
+        self.swap_rounds = False
+
+    @torch.no_grad()
+    def reset_parameters(self, generator=None):
+        cfg = self.cfg
+        a_uw = 1.0 / math.sqrt(self.d)
+        a_v = 1.0 / math.sqrt(self.C * self.K_t * self.d)      # same as 1/sqrt(C*k*m*d): K_t = k*m = 512
+        if cfg.init_arg_is_variance:
+            a_uw, a_v = math.sqrt(a_uw), math.sqrt(a_v)
+        self.U.normal_(0.0, a_uw, generator=generator)
+        self.W_gate.normal_(0.0, a_uw, generator=generator)
+        self.V.normal_(0.0, a_v, generator=generator)
+        key_std = cfg.peer_key_init_std or 1.0 / math.sqrt(self.dk // 2)
+        for t in range(self.C):
+            self.queries[t].normal_(0.0, cfg.router_init_std, generator=generator)
+            self.keys1[t].normal_(0.0, key_std, generator=generator)
+            self.keys2[t].normal_(0.0, key_std, generator=generator)
+
+    # ---- product-key retrieval for one round ----
+    def retrieve(self, x, t):
+        """x: [n, d]. Returns cell ids [n, H, k], weights [n, H, k] (fp32), lb loss (scalar)."""
+        n = x.shape[0]
+        H, k, half, n_sub = self.H, self.k, self.dk // 2, self.n_sub
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            q = (x.float() @ self.queries[t].float()).view(n, H, self.dk)
+            s1 = q[..., :half] @ self.keys1[t].float().t()                  # [n, H, n_sub]
+            s2 = q[..., half:] @ self.keys2[t].float().t()
+            with torch.no_grad():   # exact top-k of s1[a] + s2[b]: the winners lie in top-k(s1) x top-k(s2)
+                v1, i1 = s1.topk(k, dim=-1)
+                v2, i2 = s2.topk(k, dim=-1)
+                comb = (v1[..., :, None] + v2[..., None, :]).flatten(-2)    # [n, H, k*k]
+                best = comb.topk(k, dim=-1).indices
+                a = i1.gather(-1, best // k)
+                b = i2.gather(-1, best % k)
+            score = s1.gather(-1, a) + s2.gather(-1, b)                     # differentiable, [n, H, k]
+            w = torch.softmax(score, dim=-1) * (self.cfg.peer_gate_scale * k)
+            cells = a * n_sub + b
+            # load balance over the N cells, per head (Switch-style N * sum_i f_i P_i; 1.0 = balanced).
+            # The full softmax over all N = n_sub^2 cells factorises: P(a, b) = softmax(s1)_a * softmax(s2)_b.
+            p1, p2 = torch.softmax(s1, -1), torch.softmax(s2, -1)
+            P = torch.einsum("nha,nhb->hab", p1, p2).reshape(H, -1) / n     # [H, N]
+            f = torch.zeros(H, self.N, device=x.device)
+            f.scatter_add_(1, cells.detach().permute(1, 0, 2).reshape(H, -1),
+                           torch.ones(H, n * k, device=x.device))
+            f = f / (n * k)
+            lb = self.N * (f * P).sum(-1).mean()
+        return cells, w, lb
+
+    def _cells_out(self, xs, idx, w):
+        """xs [c, d], idx [c, K], w [c, K] -> sum_j w_j * SiLU(x.w_gate_j) (x.u_j) v_j  ([c, d])."""
+        ug = F.embedding(idx, self.U).to(xs.dtype)                          # [c, K, d]  per-token gather
+        gg = F.embedding(idx, self.W_gate).to(xs.dtype)
+        xu = torch.bmm(ug, xs[:, :, None]).squeeze(-1)                      # [c, K]
+        xg = torch.bmm(gg, xs[:, :, None]).squeeze(-1)
+        h = F.silu(xg) * xu
+        coef = (h.float() * w).to(self.V.dtype)
+        return F.embedding_bag(idx, self.V, per_sample_weights=coef, mode="sum").to(xs.dtype)
+
+    def forward(self, x0):
+        B, T, d = x0.shape
+        x0f = x0.reshape(-1, d)
+        n = x0f.shape[0]
+        x = x0f
+        lb_total = x0f.new_zeros((), dtype=torch.float32)
+        order = list(range(self.C))[::-1] if self.swap_rounds else list(range(self.C))
+        chunk = max(1, self.cfg.peer_token_chunk)
+        for t in order:
+            cells, w, lb = self.retrieve(x, t)
+            lb_total = lb_total + lb
+            idx = cells.reshape(n, -1)
+            wf = w.reshape(n, -1)
+            if self.training:
+                with torch.no_grad():
+                    self._usage[t] += torch.bincount(idx.reshape(-1), minlength=self.N).float()
+            parts = []
+            for s in range(0, n, chunk):
+                args = (x[s:s + chunk], idx[s:s + chunk], wf[s:s + chunk])
+                if torch.is_grad_enabled():   # recompute the [chunk, K, d] gathers in backward
+                    parts.append(checkpoint(self._cells_out, *args, use_reentrant=False))
+                else:
+                    parts.append(self._cells_out(*args))
+            x = x + torch.cat(parts, 0) / math.sqrt(self.C)
+        y_minus_x0 = (x - x0f) + self.shared(x0f)
+        return y_minus_x0.view(B, T, d), lb_total / self.C
+
+    # ---- interface shared with DynamicCircuitFFN (no-ops / usage-based metrics) ----
+    def commit_stats(self):
+        pass
+
+    def regroup(self, generator=None):
+        raise RuntimeError("PEER-CoE-Free has no circuits to regroup")
+
+    @torch.no_grad()
+    def structure_metrics(self):
+        used = self._usage.sum(0) > 0
+        self._ever |= used
+        return {
+            "cell_coverage_frac": float(used.float().mean()),        # cells picked at least once in this log window
+            "cell_coverage_frac_ever": float(self._ever.float().mean()),
+        }
+
+    @torch.no_grad()
+    def pop_routing_stats(self):
+        out = {}
+        u = self._usage
+        if u.sum() > 0:
+            p = u / u.sum(1, keepdim=True).clamp_min(1)
+            ent = -(p * p.clamp_min(1e-12).log()).sum(1) / math.log(self.N)   # over cells, 1.0 = balanced
+            out["router_usage_entropy"] = [round(float(e), 4) for e in ent]
+            out["router_max_load"] = [round(float(v), 6) for v in p.max(1).values]
+        self._usage.zero_()
+        return out
+
+
 # --------------------------------------------------------------------------- model
 class Block(nn.Module):
     def __init__(self, cfg: ModelConfig, gcfg: GroupingConfig, use_come: bool):
@@ -324,7 +482,12 @@ class Block(nn.Module):
         self.attn = Attention(cfg)
         self.norm2 = RMSNorm(cfg.d_model, cfg.norm_eps)
         self.use_come = use_come
-        self.ffn = DynamicCircuitFFN(cfg, gcfg) if use_come else SwiGLU(cfg.d_model, cfg.d_ff_dense)
+        if not use_come:
+            self.ffn = SwiGLU(cfg.d_model, cfg.d_ff_dense)
+        elif cfg.arm == "peer_free":
+            self.ffn = PeerFreeFFN(cfg, gcfg)
+        else:
+            self.ffn = DynamicCircuitFFN(cfg, gcfg)
 
     def forward(self, h, cos, sin):
         h = h + self.attn(self.norm1(h), cos, sin)
@@ -407,6 +570,8 @@ class CoMEv2(nn.Module):
             "non_embedding": total - emb,
             "cell_pool": sum(p.numel() for p in groups["cell_pool"]),
             "circuit_router": sum(p.numel() for p in groups["circuit_router"]),
-            "active_cells_per_token_per_layer": self.cfg.n_rounds * self.cfg.k_grp * self.cfg.circuit_size
-            if self.cfg.come_layers else 0,
+            "active_cells_per_token_per_layer": (
+                self.cfg.n_rounds * (self.cfg.peer_heads * self.cfg.peer_topk if self.cfg.arm == "peer_free"
+                                     else self.cfg.k_grp * self.cfg.circuit_size)
+                if self.cfg.come_layers else 0),
         }

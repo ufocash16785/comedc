@@ -6,7 +6,9 @@
 3. Regroup invariants: m unique cells per circuit, overlap <= r_max, churn computed.
 4. Small model trained on a synthetic Markov language: loss goes down, regrouping in Phase A,
    membership table frozen in Phase B, all spec metrics logged.
-5. Control arms (dyn_flat, coe_fixed, dense) run a few steps.
+5. Control arms (dyn_flat, coe_fixed, peer_free, dense) run a few steps.
+6. PEER-CoE-Free: product-key retrieval is the exact top-k, only picked cells get gradient, full-size
+   forward/backward, and the same 400-step synthetic run as section 4 for a side-by-side comparison.
 """
 import json
 import math
@@ -16,7 +18,7 @@ import time
 import torch
 
 from config import ModelConfig, GroupingConfig, TrainConfig
-from model import CoMEv2
+from model import CoMEv2, PeerFreeFFN
 from train import train
 
 torch.set_num_threads(4)
@@ -31,7 +33,9 @@ def fmt(n):
 print("== 1. parameter counts (full size) ==")
 for name, kw in [("dense (Std-Transformer)", dict(arm="dense")),
                  ("dyn_coe layers [4,8]", dict(arm="dyn_coe", come_layers=[4, 8])),
-                 ("dyn_coe layers [1,3,5,7,9,11]", dict(arm="dyn_coe"))]:
+                 ("dyn_coe layers [1,3,5,7,9,11]", dict(arm="dyn_coe")),
+                 ("peer_free layers [4,8]", dict(arm="peer_free", come_layers=[4, 8])),
+                 ("peer_free layers [1,3,5,7,9,11]", dict(arm="peer_free"))]:
     mc = ModelConfig(**kw).apply_arm()
     model = CoMEv2(mc, GroupingConfig())
     pc = model.count_params()
@@ -43,6 +47,11 @@ for name, kw in [("dense (Std-Transformer)", dict(arm="dense")),
         assert abs(pc["non_embedding"] / 1e6 - 84.95) < 0.01, pc
         assert abs(pc["total"] / 1e6 - 123.55) < 0.01, pc
     del model
+for L in ("[4,8]", "[1,3,5,7,9,11]"):
+    a = int(float(report[f"params::dyn_coe layers {L}"]["total"][:-1]) * 1e6)
+    b = int(float(report[f"params::peer_free layers {L}"]["total"][:-1]) * 1e6)
+    print(f"peer_free vs dyn_coe total params, layers {L}: {100 * (b - a) / a:+.2f}%")
+    assert abs(b - a) / a < 0.01, "PEER-CoE-Free must stay within 1% of the main arm's parameter count"
 
 # ---------------------------------------------------------------- 2. full-size fwd/bwd
 print("\n== 2. full-size dyn_coe forward/backward (B=2, T=64, CPU) ==")
@@ -128,8 +137,8 @@ print("churn per regroup:", report["small_training"]["churn_by_regroup"])
 
 # ---------------------------------------------------------------- 5. control arms
 print("\n== 5. control arms, 60 steps each ==")
-for arm in ["dyn_flat", "coe_fixed", "dense"]:
-    mc_a = ModelConfig(**{**mc.__dict__, "arm": arm, "come_layers": [1, 3]})
+for arm in ["dyn_flat", "coe_fixed", "peer_free", "dense"]:
+    mc_a = ModelConfig(**{**mc.__dict__, "arm": arm, "come_layers": [1, 3], "peer_heads": 4, "peer_topk": 16})
     tc_a = TrainConfig(**{**tc.__dict__, "total_steps": 60, "eval_every": 0, "log_every": 59,
                           "out_dir": f"/tmp/come_smoke_{arm}"})
     m_a, h_a = train(mc_a, GroupingConfig(**gc.__dict__), tc_a, verbose=False)
@@ -137,9 +146,65 @@ for arm in ["dyn_flat", "coe_fixed", "dense"]:
     report[f"arm::{arm}"] = {"loss_first": round(s[0]["loss"], 4), "loss_last": round(s[-1]["loss"], 4),
                              "rounds": mc_a.n_rounds, "k_grp": mc_a.k_grp,
                              "params": m_a.count_params()["total"]}
-    if arm == "coe_fixed":
+    if arm in ("coe_fixed", "peer_free"):
         assert not any("membership_churn_rate" in h for h in h_a)
     print(arm, report[f"arm::{arm}"])
+
+# ---------------------------------------------------------------- 6. PEER-CoE-Free
+print("\n== 6. PEER-CoE-Free checks ==")
+small = PeerFreeFFN(ModelConfig(arm="peer_free", d_model=64, n_cells=1024, circuit_size=64, peer_heads=4,
+                                peer_topk=16, d_shared=16).apply_arm(), GroupingConfig())
+small.reset_parameters(torch.Generator().manual_seed(1))
+xq = torch.randn(200, 64)
+cells, w, lb0 = small.retrieve(xq, 0)
+q = (xq @ small.queries[0]).view(200, 4, 32)
+full = ((q[..., :16] @ small.keys1[0].t())[..., :, None] + (q[..., 16:] @ small.keys2[0].t())[..., None, :]).flatten(-2)
+exact = bool((cells.sort(-1).values == full.topk(16, -1).indices.sort(-1).values).all())
+assert exact, "product-key top-k must equal brute-force top-k over all N cells"
+print(f"product-key top-k == brute-force top-k over all cells: {exact}; lb at init {lb0.item():.4f} (1.0 = balanced)")
+
+mc_p = ModelConfig(arm="peer_free").apply_arm()
+model = CoMEv2(mc_p, GroupingConfig(), seed=0)
+pm = model.come_modules()[0]
+x = torch.randint(0, mc_p.vocab_size, (2, 64)); y = torch.randint(0, mc_p.vocab_size, (2, 64))
+t = time.time()
+logits, loss, lb = model(x, y)
+(loss + 0.01 * lb).backward()
+dt = time.time() - t
+assert torch.isfinite(loss) and torch.isfinite(lb)
+gns = {k: float(torch.stack([p.grad.norm() for p in v if p.grad is not None]).norm())
+       for k, v in model.param_groups().items()}
+assert all(v > 0 for v in gns.values())
+picked = pm._usage.sum(0) > 0
+has_grad = pm.U.grad.abs().sum(1) > 0
+assert not has_grad[~picked].any(), "cells that no token picked must get no gradient"
+print(f"full-size peer_free: loss {loss.item():.4f} lb {lb.item():.4f} fwd+bwd {dt:.1f}s  "
+      f"grad norms {({k: round(v, 5) for k, v in gns.items()})}  cells with gradient {int(has_grad.sum())} "
+      f"/ picked {int(picked.sum())} / N {mc_p.n_cells}")
+report["peer_free_checks"] = {"product_key_exact": exact, "lb_init_small": round(lb0.item(), 4),
+                              "full_size_loss": round(loss.item(), 4), "full_size_lb": round(lb.item(), 4),
+                              "grad_norms": {k: round(v, 5) for k, v in gns.items()},
+                              "fwd_bwd_seconds_cpu": round(dt, 1)}
+del model
+
+print("\n-- same 400-step synthetic run as section 4, arm peer_free --")
+mc_p = ModelConfig(**{**mc.__dict__, "arm": "peer_free", "peer_heads": 4, "peer_topk": 16})
+tc_p = TrainConfig(**{**tc.__dict__, "out_dir": "/tmp/come_smoke_peer_free_400"})
+_, hist_p = train(mc_p, GroupingConfig(**gc.__dict__), tc_p)
+sp = [h for h in hist_p if "loss" in h]
+ep = [h for h in hist_p if "val_loss" in h]
+assert sp[-1]["loss"] < sp[0]["loss"] - 2.0
+assert not any("membership_churn_rate" in h for h in hist_p)
+tps = lambda hs: sum(h["tokens_per_s"] for h in hs[1:]) / max(1, len(hs) - 1)
+report["peer_free_vs_dyn_coe_400"] = {
+    "dyn_coe": {"loss_last": round(last, 4), "val_loss": round(evals[-1]["val_loss"], 4),
+                "swap_penalty": round(evals[-1]["swap_penalty"], 4), "tokens_per_s_cpu": round(tps(steps))},
+    "peer_free": {"loss_last": round(sp[-1]["loss"], 4), "val_loss": round(ep[-1]["val_loss"], 4),
+                  "swap_penalty": round(ep[-1]["swap_penalty"], 4), "tokens_per_s_cpu": round(tps(sp)),
+                  "cell_coverage_frac_last_window": sp[-1].get("cell_coverage_frac"),
+                  "router_usage_entropy": sp[-1].get("router_usage_entropy")},
+}
+print(json.dumps(report["peer_free_vs_dyn_coe_400"], indent=1))
 
 with open("/tmp/come_smoke/report.json", "w") as f:
     json.dump(report, f, indent=2, default=str)

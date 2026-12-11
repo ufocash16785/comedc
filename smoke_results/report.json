@@ -20,33 +20,47 @@
     "circuit_router": "0.29M",
     "active_cells_per_token_per_layer": 1024
   },
+  "params::peer_free layers [4,8]": {
+    "total": "191.59M",
+    "non_embedding": "153.00M",
+    "cell_pool": "75.50M",
+    "circuit_router": "0.80M",
+    "active_cells_per_token_per_layer": 1024
+  },
+  "params::peer_free layers [1,3,5,7,9,11]": {
+    "total": "327.68M",
+    "non_embedding": "289.08M",
+    "cell_pool": "226.49M",
+    "circuit_router": "2.41M",
+    "active_cells_per_token_per_layer": 1024
+  },
   "full_size_fwd_bwd": {
-    "loss": 11.0123,
-    "lb": 1.5509,
+    "loss": 11.0668,
+    "lb": 1.5694,
     "grad_norms": {
-      "backbone": 27.95387,
-      "circuit_router": 0.05032,
-      "cell_pool": 1.11436
+      "backbone": 29.52173,
+      "circuit_router": 0.04854,
+      "cell_pool": 1.17792
     },
-    "fwd_bwd_seconds_cpu": 8.9
+    "fwd_bwd_seconds_cpu": 7.4
   },
   "regroup_invariants": {
-    "membership_churn_rate": 0.96923828125,
-    "circuit_overlap_jaccard": 0.003588633146136999,
-    "circuit_overlap_jaccard_adj": 0.004176185932010412,
-    "circuit_overlap_jaccard_max": 0.02297702245414257,
+    "membership_churn_rate": 0.9710693359375,
+    "circuit_overlap_jaccard": 0.003588402643799782,
+    "circuit_overlap_jaccard_adj": 0.0034914081916213036,
+    "circuit_overlap_jaccard_max": 0.01890547201037407,
     "cell_coverage_frac": 0.945068359375,
     "cell_max_overlap": 4
   },
   "small_training": {
     "loss_first": 6.2628,
-    "loss_last": 1.4424,
+    "loss_last": 1.4433,
     "val": {
       "step": 399,
-      "val_loss": 1.4391107439994812,
-      "val_ppl": 4.2169442062333395,
-      "val_loss_swapped_rounds": 1.451294207572937,
-      "swap_penalty": 0.012183463573455677
+      "val_loss": 1.4394116401672363,
+      "val_ppl": 4.21821325950169,
+      "val_loss_swapped_rounds": 1.4545493245124816,
+      "swap_penalty": 0.015137684345245317
     },
     "churn_by_regroup": [
       0.8071,
@@ -54,16 +68,16 @@
       0.6377,
       0.6406,
       0.6318,
-      0.5825
+      0.6494
     ],
     "final_structure": {
-      "circuit_overlap_jaccard": 0.015388986095786095,
-      "cell_coverage_frac": 0.81494140625,
+      "circuit_overlap_jaccard": 0.015277205966413021,
+      "cell_coverage_frac": 0.81591796875,
       "router_usage_entropy": [
-        0.9923,
-        0.9936
+        0.9943,
+        0.9889
       ],
-      "cross_round_asymmetry": 0.9386106133460999
+      "cross_round_asymmetry": 0.9526368379592896
     }
   },
   "arm::dyn_flat": {
@@ -80,11 +94,49 @@
     "k_grp": 1,
     "params": 1344640
   },
+  "arm::peer_free": {
+    "loss_first": 6.2596,
+    "loss_last": 2.3543,
+    "rounds": 2,
+    "k_grp": 1,
+    "params": 1406080
+  },
   "arm::dense": {
     "loss_first": 6.276,
     "loss_last": 2.4979,
     "rounds": 2,
     "k_grp": 1,
     "params": 722048
+  },
+  "peer_free_checks": {
+    "product_key_exact": true,
+    "lb_init_small": 1.0105,
+    "full_size_loss": 11.0621,
+    "full_size_lb": 2.5942,
+    "grad_norms": {
+      "backbone": 28.27093,
+      "circuit_router": 0.48555,
+      "cell_pool": 13.24514
+    },
+    "fwd_bwd_seconds_cpu": 4.5
+  },
+  "peer_free_vs_dyn_coe_400": {
+    "dyn_coe": {
+      "loss_last": 1.4433,
+      "val_loss": 1.4394,
+      "swap_penalty": 0.0151,
+      "tokens_per_s_cpu": 13178
+    },
+    "peer_free": {
+      "loss_last": 1.4363,
+      "val_loss": 1.4305,
+      "swap_penalty": 1.6859,
+      "tokens_per_s_cpu": 3964,
+      "cell_coverage_frac_last_window": 1.0,
+      "router_usage_entropy": [
+        0.9779,
+        0.9688
+      ]
+    }
   }
 }
