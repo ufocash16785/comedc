@@ -8,7 +8,7 @@
    membership table frozen in Phase B, all spec metrics logged.
 5. Control arms (dyn_flat, coe_fixed, peer_free, dense, dense_iso) run a few steps.
 7. Code-review checks: bmm == loop (outputs, grads, member stats), circuit gate scale before/after
-   (circuit_gate_mult=1 reproduces the old 1/G scale), share_penalty schedule.
+   (gate_scale_by_g=False reproduces the old 1/G scale), share_penalty schedule.
 6. PEER-CoE-Free: product-key retrieval is the exact top-k, only picked cells get gradient, full-size
    forward/backward, and the same 400-step synthetic run as section 4 for a side-by-side comparison.
 """
@@ -35,8 +35,7 @@ def fmt(n):
 # ---------------------------------------------------------------- 1. parameter counts
 print("== 1. parameter counts (full size) ==")
 for name, kw in [("dense (Std-Transformer)", dict(arm="dense")),
-                 ("dense_iso layers [4,8]", dict(arm="dense_iso", come_layers=[4, 8])),
-                 ("dense_iso layers [1,3,5,7,9,11]", dict(arm="dense_iso")),
+                 ("dense_iso (12 layers x 1280)", dict(arm="dense_iso")),
                  ("dyn_coe layers [4,8]", dict(arm="dyn_coe", come_layers=[4, 8])),
                  ("dyn_coe layers [1,3,5,7,9,11]", dict(arm="dyn_coe")),
                  ("peer_free layers [4,8]", dict(arm="peer_free", come_layers=[4, 8])),
@@ -53,7 +52,7 @@ for name, kw in [("dense (Std-Transformer)", dict(arm="dense")),
             [mod.out_features for mod in b.ffn.modules() if isinstance(mod, torch.nn.Linear)][0] for b in model.blocks]
         print("   FFN width by layer:", report[f"params::{name}"]["ffn_width_by_layer"])
         for i, w in enumerate(report[f"params::{name}"]["ffn_width_by_layer"]):
-            assert w == (1280 if i in mc.come_layers else 2048), (i, w)
+            assert w == 1280, (i, w)      # dense_iso_scope="all": every layer at the iso width
         assert not model.come_modules()
     elif name.startswith("dense"):
         assert abs(pc["non_embedding"] / 1e6 - 84.95) < 0.01, pc
@@ -103,8 +102,8 @@ report["full_size_fwd_bwd"] = {"loss": round(loss.item(), 4), "lb": round(lb.ite
                                "grad_norms": {k: round(v, 5) for k, v in gns.items()},
                                "fwd_bwd_seconds_cpu": round(dt, 1), "circuit_impl_used": cm.last_impl}
 
-print("-- same step with circuit_gate_mult=1.0 (the pre-review gate, s_{t,g} ~ 1/G) --")
-m_old = CoMEv2(ModelConfig(arm="dyn_coe", circuit_gate_mult=1.0).apply_arm(), gc, seed=0)
+print("-- same step with gate_scale_by_g=False (the pre-review gate, s_{t,g} ~ 1/G) --")
+m_old = CoMEv2(ModelConfig(arm="dyn_coe", gate_scale_by_g=False).apply_arm(), gc, seed=0)
 _, loss_o, lb_o = m_old(x, y)
 (loss_o + 0.01 * lb_o).backward()
 gns_old = {k: float(torch.stack([p.grad.norm() for p in v if p.grad is not None]).norm())
@@ -270,8 +269,8 @@ assert cm_s.share_penalty_at(0.9) == 1.0
 print("share_penalty cosine 1.0 -> 0.3 at p = 0, .25, .5, .75, 1:", sched)
 report["share_penalty_schedule_cosine"] = sched
 
-print("\n-- section 4 run again with circuit_gate_mult=1.0 (pre-review gate) --")
-mc_o = ModelConfig(**{**mc.__dict__, "circuit_gate_mult": 1.0})
+print("\n-- section 4 run again with gate_scale_by_g=False (pre-review gate) --")
+mc_o = ModelConfig(**{**mc.__dict__, "gate_scale_by_g": False})
 tc_o = TrainConfig(**{**tc.__dict__, "out_dir": "/tmp/come_smoke_gate1"})
 _, hist_o = train(mc_o, GroupingConfig(**gc.__dict__), tc_o, verbose=False)
 so = [h for h in hist_o if "loss" in h]

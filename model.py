@@ -115,7 +115,10 @@ class DynamicCircuitFFN(nn.Module):
         self.collect_stats = False   # turned on by the trainer on stats steps
         self.swap_rounds = False     # eval-only ablation: apply routers in reverse order (spec 4, gate 2)
         self.cfg = cfg
-        self.gate_mult = float(G) if cfg.circuit_gate_mult is None else float(cfg.circuit_gate_mult)
+        if cfg.circuit_gate_mult is not None:
+            self.gate_mult = float(cfg.circuit_gate_mult)
+        else:
+            self.gate_mult = float(G) if cfg.gate_scale_by_g else 1.0
         self.last_impl = None        # "bmm" or "loop": what the last forward used
 
     # ---- init (spec 3.1) ----
@@ -540,7 +543,7 @@ class Block(nn.Module):
         self.attn = Attention(cfg)
         self.norm2 = RMSNorm(cfg.d_model, cfg.norm_eps)
         self.use_come = use_come and cfg.arm != "dense_iso"
-        if use_come and cfg.arm == "dense_iso":
+        if cfg.arm == "dense_iso" and (use_come or cfg.dense_iso_scope == "all"):
             self.ffn = SwiGLU(cfg.d_model, cfg.iso_width())       # Iso-Active-Compute dense control
         elif not use_come:
             self.ffn = SwiGLU(cfg.d_model, cfg.d_ff_dense)
@@ -621,6 +624,14 @@ class CoMEv2(nn.Module):
                 backbone.append(p)
         return {"backbone": backbone, "circuit_router": router, "cell_pool": cell}
 
+    def _ffn_width(self, b):
+        """Active FFN hidden width per token in one block (dense: d_ff; CoME: C*k*m active cells + d_shared)."""
+        if not b.use_come:
+            return b.ffn.w_up.out_features
+        c = self.cfg
+        cells = c.peer_heads * c.peer_topk if c.arm == "peer_free" else c.k_grp * c.circuit_size
+        return c.n_rounds * cells + c.d_shared
+
     def count_params(self):
         groups = self.param_groups()
         total = sum(p.numel() for g in groups.values() for p in g)
@@ -630,6 +641,7 @@ class CoMEv2(nn.Module):
             "non_embedding": total - emb,
             "cell_pool": sum(p.numel() for p in groups["cell_pool"]),
             "circuit_router": sum(p.numel() for p in groups["circuit_router"]),
+            "ffn_hidden_per_layer": [self._ffn_width(b) for b in self.blocks],
             "active_cells_per_token_per_layer": (
                 self.cfg.n_rounds * (self.cfg.peer_heads * self.cfg.peer_topk if self.cfg.arm == "peer_free"
                                      else self.cfg.k_grp * self.cfg.circuit_size)

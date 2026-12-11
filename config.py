@@ -29,10 +29,11 @@ class ModelConfig:
     k_grp: int = 1                   # SPEC  top-k circuits per round (C=2 -> 1, C=1 -> 2)
     d_shared: int = 256              # SPEC  shared dense SwiGLU expert width
     router_init_std: float = 0.02    # DEFAULT  routers R_t are independent random init (spec 3.1)
-    # Circuit gate = circuit_gate_mult * s_{t,g}. None -> G, so a circuit's expected weight under a uniform
-    # router is 1.0 (same scale as PEER-CoE-Free's k * softmax, and independent of G). 1.0 = old behaviour,
-    # where s_{t,g} ~ 1/G shrank every circuit output by G (code review, 2026-12-11).
-    circuit_gate_mult: Optional[float] = None   # DEFAULT
+    # Circuit gate = G * s_{t,g} when gate_scale_by_g (default), so a circuit's expected weight under a
+    # uniform router is 1.0 (same scale as PEER-CoE-Free's k * softmax, and independent of G).
+    # gate_scale_by_g=False is the old gate s_{t,g} ~ 1/G, which shrank every circuit output by G (code review).
+    gate_scale_by_g: bool = True     # DEFAULT
+    circuit_gate_mult: Optional[float] = None   # explicit override of the multiplier (wins over gate_scale_by_g)
     # "bmm": pad tokens per circuit to the largest circuit load and run 3 batched GEMMs per round.
     # "loop": one GEMM per circuit (G Python iterations). bmm falls back to loop when padding would
     # exceed bmm_max_pad x the real token slots (very unbalanced routing, e.g. right after init).
@@ -51,8 +52,9 @@ class ModelConfig:
     # "dyn_flat"  : DynCircuit-Flat        C=1, top-2, overlapping, regrouped
     # "coe_fixed" : CoE-Coarse-Fixed       C=2, top-1, disjoint, never regrouped
     # "dense"     : Std-Transformer        all layers dense FFN (d_ff_dense = 2048, backbone reference)
-    # "dense_iso" : Std-Transformer, Iso-Active-Compute: the come_layers use a dense SwiGLU of width
-    #               C*k*m + d_shared = 1280 (same active FFN MACs as dyn_coe), the other layers 2048
+    # "dense_iso" : Std-Transformer, Iso-Active-Compute: dense SwiGLU of width C*k*m + d_shared = 1280
+    #               (= active width of one CoME layer). dense_iso_scope="all": all 12 layers 1280 (default);
+    #               "come_layers": only the come_layers 1280, the other layers 2048
     # "peer_free" : PEER-CoE-Free          C=2, each token freely picks K_t=512 single cells per round
     #                                      (PEER product-key retrieval, no circuits, no regrouping)
     arm: str = "dyn_coe"
@@ -67,6 +69,7 @@ class ModelConfig:
     peer_gate_scale: float = 1.0     # DEFAULT
     peer_token_chunk: int = 512      # DEFAULT  tokens per gather chunk (recomputed in backward to bound memory)
     d_ff_iso: Optional[int] = None   # dense_iso width; None -> n_rounds * k_grp * circuit_size + d_shared
+    dense_iso_scope: str = "all"     # DEFAULT  "all" | "come_layers"
 
     def iso_width(self):
         return self.d_ff_iso or (self.n_rounds * self.k_grp * self.circuit_size + self.d_shared)
