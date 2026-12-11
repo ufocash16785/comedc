@@ -100,7 +100,7 @@ for m in model.come_modules():
 print(f"A entries observed after 1 step: {int((cm.A_obs > 0).sum())} / {cm.A_obs.numel()}")
 report["full_size_fwd_bwd"] = {"loss": round(loss.item(), 4), "lb": round(lb.item(), 4),
                                "grad_norms": {k: round(v, 5) for k, v in gns.items()},
-                               "fwd_bwd_seconds_cpu": round(dt, 1), "circuit_impl_used": cm.last_impl}
+                               "fwd_bwd_seconds_cpu": round(dt, 1), "circuit_dispatch_used": cm.last_impl}
 
 print("-- same step with gate_scale_by_g=False (the pre-review gate, s_{t,g} ~ 1/G) --")
 m_old = CoMEv2(ModelConfig(arm="dyn_coe", gate_scale_by_g=False).apply_arm(), gc, seed=0)
@@ -236,15 +236,15 @@ print("\n== 7. code-review checks ==")
 eq = {}
 for arm in ["dyn_coe", "dyn_flat"]:
     mce = ModelConfig(arm=arm, d_model=128, n_cells=2048, n_circuits=16, circuit_size=128, d_shared=32,
-                      bmm_max_pad=1e9).apply_arm()
+                      bmm_max_pad=1e9, circuit_dispatch="batched").apply_arm()
     a = DynamicCircuitFFN(mce, GroupingConfig(stats_candidates=0)); a.reset_parameters(torch.Generator().manual_seed(3))
     with torch.no_grad():
         a.V.mul_(30)                     # trained-like output scale, so differences would show
-    b = copy.deepcopy(a); b.cfg = copy.deepcopy(mce); b.cfg.circuit_impl = "loop"
+    b = copy.deepcopy(a); b.cfg = copy.deepcopy(mce); b.cfg.circuit_dispatch = "loop"
     a.train(); b.train(); a.collect_stats = b.collect_stats = True
     xe = torch.randn(4, 64, 128)
     ya, la = a(xe); yb, lb_ = b(xe)
-    assert a.last_impl == "bmm" and b.last_impl == "loop"
+    assert a.last_impl == "batched" and b.last_impl == "loop"
     (ya.square().sum() + la).backward(); (yb.square().sum() + lb_).backward()
     r = {"out_max_abs_diff": (ya - yb).abs().max().item(),
          "grad_rel_diff_max": max(((getattr(a, n).grad - getattr(b, n).grad).norm() / getattr(b, n).grad.norm()).item()

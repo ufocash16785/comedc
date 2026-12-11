@@ -194,7 +194,7 @@ def train(mc: ModelConfig, gc: GroupingConfig, tc: TrainConfig, cell_pool_wd=0.0
             rec = {"step": step, "phase": "A" if step < phase_b_start else "B", "lr": lr,
                    "loss": loss_acc, "lb_loss": lb_acc, **gn, "total_grad_norm": total_norm,
                    "clip_scale": clip_scale, "tokens_per_s": tokens_since / max(dt, 1e-9),
-                   "circuit_impl": getattr(model.come_modules()[0], "last_impl", None) if model.come_modules() else None}
+                   "circuit_dispatch": getattr(model.come_modules()[0], "last_impl", None) if model.come_modules() else None}
             rec.update(structure_summary(model))
             if model.come_modules():
                 rs = [m.pop_routing_stats() for m in model.come_modules()]
@@ -258,7 +258,7 @@ def main():
     ap.add_argument("--share_penalty", type=float, default=None)
     ap.add_argument("--share_penalty_schedule", default=None, choices=["constant", "linear", "cosine"])
     ap.add_argument("--share_penalty_final", type=float, default=None)
-    ap.add_argument("--circuit_impl", default=None, choices=["bmm", "loop"])
+    ap.add_argument("--circuit_dispatch", default=None, choices=["loop", "batched"])
     a = ap.parse_args()
     mc, gc, tc = ModelConfig(arm=a.arm), GroupingConfig(), TrainConfig()
     if a.come_layers:
@@ -273,8 +273,8 @@ def main():
     for k in ("share_penalty", "share_penalty_schedule", "share_penalty_final"):
         if getattr(a, k) is not None:
             setattr(gc, k, getattr(a, k))
-    if a.circuit_impl:
-        mc.circuit_impl = a.circuit_impl
+    if a.circuit_dispatch:
+        mc.circuit_dispatch = a.circuit_dispatch
     tc.compile = a.compile
     train(mc, gc, tc)
 

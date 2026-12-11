@@ -34,10 +34,11 @@ class ModelConfig:
     # gate_scale_by_g=False is the old gate s_{t,g} ~ 1/G, which shrank every circuit output by G (code review).
     gate_scale_by_g: bool = True     # DEFAULT
     circuit_gate_mult: Optional[float] = None   # explicit override of the multiplier (wins over gate_scale_by_g)
-    # "bmm": pad tokens per circuit to the largest circuit load and run 3 batched GEMMs per round.
-    # "loop": one GEMM per circuit (G Python iterations). bmm falls back to loop when padding would
-    # exceed bmm_max_pad x the real token slots (very unbalanced routing, e.g. right after init).
-    circuit_impl: str = "bmm"        # DEFAULT
+    # Circuit dispatch. "loop": one GEMM per circuit (G Python iterations per round).
+    # "batched": pad each circuit's tokens to the largest circuit load and run all G circuits as batched
+    # GEMMs ([G, max_tok, d] x [G, d, m]); falls back to "loop" when the padding would exceed
+    # bmm_max_pad x the real token slots (very unbalanced routing). Both are mathematically identical.
+    circuit_dispatch: str = "loop"   # USER CHOICE (2026-12-11 plan): "loop" | "batched"
     bmm_max_pad: float = 4.0         # DEFAULT
 
     # ---- init (spec 3.1) ----

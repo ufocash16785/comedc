@@ -119,7 +119,7 @@ class DynamicCircuitFFN(nn.Module):
             self.gate_mult = float(cfg.circuit_gate_mult)
         else:
             self.gate_mult = float(G) if cfg.gate_scale_by_g else 1.0
-        self.last_impl = None        # "bmm" or "loop": what the last forward used
+        self.last_impl = None        # "batched" or "loop": what the last forward used
 
     # ---- init (spec 3.1) ----
     @torch.no_grad()
@@ -198,8 +198,8 @@ class DynamicCircuitFFN(nn.Module):
         cap = int(counts.max()) if n_slots else 0
         stats = self.collect_stats and self.training
         delta = torch.zeros_like(x)
-        if self.cfg.circuit_impl == "bmm" and 0 < cap * G <= self.cfg.bmm_max_pad * n_slots:
-            self.last_impl = "bmm"
+        if self.cfg.circuit_dispatch == "batched" and 0 < cap * G <= self.cfg.bmm_max_pad * n_slots:
+            self.last_impl = "batched"
             starts = counts.cumsum(0) - counts
             rank = torch.arange(n_slots, device=x.device) - starts[circ_sorted]      # slot inside its circuit
             Xp = x.new_zeros(G, cap, d).index_put((circ_sorted, rank), x[tok_sorted])   # [G, cap, d], zero-padded
