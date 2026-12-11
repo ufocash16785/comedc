@@ -11,7 +11,8 @@ Intersection-protection filter
     Candidate cells are the members of the circuits that the new fact's tokens are routed to (any round,
     any CoME layer). Each candidate gets
       r_i  = number of circuits that contain cell i (summed over every layer that indexes the same pool,
-             so a cell shared across layers in unipool_coe counts every use), and
+             so a cell shared across layers in unipool_coe counts every use, and over the per-round tables
+             of core_sat_coe), and
       bg_i = mean |SiLU(x.w_gate_i) * (x.u_i)| over background tokens x entering that layer (the layer's
              RMSNorm output, i.e. the round-1 input; round-2 inputs are not recomputed per cell).
     Cells are ranked by r_i (low first), then by bg_i (low first), and the first edit_top_cells form the
@@ -77,9 +78,12 @@ def overlap_counts(model):
 
 
 @torch.no_grad()
-def select_editable_cells(model, fact_idx, background_idx, edit_top_cells=2000, background_chunk=4096):
+def select_editable_cells(model, fact_idx, background_idx, edit_top_cells=2000, background_chunk=4096,
+                          protect_core_cells=True):
     """Returns {"cells": {layer: LongTensor}, "r": {layer: tensor}, "bg": {layer: tensor},
-    "candidates": {layer: LongTensor}, "hit_circuits": {layer: LongTensor}}."""
+    "candidates": {layer: LongTensor}, "hit_circuits": {layer: LongTensor}, "excluded_core": {layer: int}}.
+    protect_core_cells (core_sat_coe only): drop every core cell (core of any circuit) from the candidates, so
+    S holds satellite cells only. If fewer than edit_top_cells satellite candidates exist, S is smaller."""
     layers = dict(_come_layers(model))
     if not layers:
         raise ValueError("model has no circuit CoME layers")
@@ -87,11 +91,16 @@ def select_editable_cells(model, fact_idx, background_idx, edit_top_cells=2000, 
     back = _run_recording(model, background_idx)
     r_all = overlap_counts(model)
     rows = []          # (r, bg_rank_key, layer, cell)
-    info = {"cells": {}, "r": {}, "bg": {}, "candidates": {}, "hit_circuits": {}}
+    info = {"cells": {}, "r": {}, "bg": {}, "candidates": {}, "hit_circuits": {}, "excluded_core": {}}
     for li, m in layers.items():
-        _, routing = fact[li]
+        _, routing = fact[li]                  # eval forward, rounds in order: routing[t] is round t
         hit = torch.unique(torch.cat([t.reshape(-1) for t in routing]))
-        cand = torch.unique(m.M[hit].reshape(-1))
+        cand = torch.unique(torch.cat([m.round_members(t)[torch.unique(r_t)].reshape(-1)
+                                       for t, r_t in enumerate(routing)]))
+        if protect_core_cells and m.core_sat:
+            keep = ~torch.isin(cand, m.core_cells())
+            info["excluded_core"][li] = int((~keep).sum())
+            cand = cand[keep]
         xb = back[li][0]
         bg = torch.zeros(cand.numel(), device=cand.device)
         for s in range(0, xb.shape[0], background_chunk):
