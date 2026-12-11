@@ -5,7 +5,7 @@ Usage (4090, first throughput check on layers [4, 8]):
 Full run:
     python train.py --train_bin data/train.bin --val_bin data/val.bin
 Control arms:  --arm dyn_flat | coe_fixed | peer_free | dense | dense_iso
-Variants:      --arm dyn_coe_ucb | unipool_coe | dyn_coe_gated
+Variants:      --arm dyn_coe_ucb | unipool_coe | dyn_coe_gated | proto_coe | core_sat_coe
 """
 import argparse
 import json
@@ -141,7 +141,8 @@ def train(mc: ModelConfig, gc: GroupingConfig, tc: TrainConfig, cell_pool_wd=0.0
         print(f"[params] {pc}")
 
     phase_b_start = int(gc.phase_a_frac * tc.total_steps)
-    regroup_enabled = mc.arm in ("dyn_coe", "dyn_flat", "dyn_coe_ucb", "unipool_coe", "dyn_coe_gated") \
+    regroup_enabled = mc.arm in ("dyn_coe", "dyn_flat", "dyn_coe_ucb", "unipool_coe", "dyn_coe_gated",
+                               "proto_coe", "core_sat_coe") \
         and len(model.come_modules()) > 0
     history = []
     t0 = time.time()
@@ -191,6 +192,9 @@ def train(mc: ModelConfig, gc: GroupingConfig, tc: TrainConfig, cell_pool_wd=0.0
             last_churn = float(np.mean(churns))
             regroup_info = {"membership_churn_rate": last_churn, "share_penalty": outs[0]["share_penalty"],
                             "per_layer_churn": [round(c, 4) for c in churns]}
+            for key in ("core_churn", "sat_churn_rate"):
+                if key in outs[0]:
+                    regroup_info[key] = float(np.mean([o[key] for o in outs]))
 
         if step % tc.log_every == 0 or regroup_info or step == tc.total_steps - 1:
             dt = time.time() - t0
@@ -248,7 +252,7 @@ def train(mc: ModelConfig, gc: GroupingConfig, tc: TrainConfig, cell_pool_wd=0.0
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arm", default="dyn_coe", choices=["dyn_coe", "dyn_flat", "coe_fixed", "peer_free", "dense", "dense_iso",
-                                                    "dyn_coe_ucb", "unipool_coe", "dyn_coe_gated"])
+                                                    "dyn_coe_ucb", "unipool_coe", "dyn_coe_gated", "proto_coe", "core_sat_coe"])
     ap.add_argument("--come_layers", default=None, help="comma list, e.g. 4,8")
     ap.add_argument("--n_circuits", type=int, default=None)
     ap.add_argument("--train_bin", default=None)

@@ -62,6 +62,12 @@ class ModelConfig:
     #                   M, A, routers and shared expert
     # "dyn_coe_gated" : circuits hold gated_member_size (768) cells; a light per-token gate keeps the top
     #                   circuit_size (512) of them -> same 512 active cells per round
+    # Higher-order grouping variants (2026-12-11 plan 2):
+    # "proto_coe"     : membership M = top-m of a learnable prototype-cell affinity S = cos(P_g, K_i) / proto_temp
+    #                   (instead of the gradient-free EMA |h| statistics); a straight-through gate (forward value
+    #                   exactly 1) sends the LM gradient into P_proto and K_cell
+    # "core_sat_coe"  : each circuit = core_frac * m fixed core cells (never regrouped) + satellite cells that
+    #                   are regrouped; separate M, A, A_obs per round t ([C, G, m], [C, G, N])
     # "peer_free" : PEER-CoE-Free          C=2, each token freely picks K_t=512 single cells per round
     #                                      (PEER product-key retrieval, no circuits, no regrouping)
     arm: str = "dyn_coe"
@@ -81,6 +87,10 @@ class ModelConfig:
     unipool_n_cells: int = 32768     # USER PLAN  shared pool size for unipool_coe (32768 or 16384)
     gated_member_size: Optional[int] = None   # dyn_coe_gated circuit capacity; None -> 1.5 * circuit_size (768)
     gated_key_dim: int = 32          # DEFAULT  gate = (x Q) . k_i, Q in R^{d x r}, one key k_i in R^r per cell
+    # proto_coe
+    proto_dim: int = 32              # USER PLAN  width of prototypes P_proto [G, r] and cell keys K_cell [N, r]
+    proto_temp: float = 0.1          # USER PLAN  S = cos(P_g, K_i) / proto_temp
+    proto_div_coef: float = 0.01     # USER PLAN  added to lb_loss: coef * ||norm(P) norm(P)^T - I||_F^2 / G
 
     def member_size(self):
         """Cells per circuit in M (= circuit_size except for dyn_coe_gated)."""
@@ -94,7 +104,8 @@ class ModelConfig:
     def apply_arm(self):
         if self.arm == "dyn_flat":
             self.n_rounds, self.k_grp = 1, 2
-        elif self.arm in ("dyn_coe", "coe_fixed", "dyn_coe_ucb", "unipool_coe", "dyn_coe_gated"):
+        elif self.arm in ("dyn_coe", "coe_fixed", "dyn_coe_ucb", "unipool_coe", "dyn_coe_gated",
+                          "proto_coe", "core_sat_coe"):
             self.n_rounds, self.k_grp = 2, 1
         elif self.arm == "peer_free":
             self.n_rounds, self.k_grp = 2, 1
@@ -137,6 +148,10 @@ class GroupingConfig:
     # the regroups a cell has spent outside every circuit (0 right after it is picked).
     ucb_explore_coef: float = 0.5    # USER PLAN
     ucb_share_penalty: Optional[float] = 0.3   # USER PLAN  share_penalty used by dyn_coe_ucb (None -> share_penalty)
+    # core_sat_coe: the first round(core_frac * m) columns of every circuit are core cells (disjoint across
+    # circuits, never regrouped); the rest are satellite cells, regrouped per round from A[t]. max_overlap and
+    # share_penalty count satellite memberships only.
+    core_frac: float = 0.5           # USER PLAN
 
 
 @dataclass

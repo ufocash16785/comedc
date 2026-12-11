@@ -95,6 +95,7 @@ class DynamicCircuitFFN(nn.Module):
         self.gcfg = gcfg
         self.gated = cfg.arm == "dyn_coe_gated"
         self.ucb = cfg.arm == "dyn_coe_ucb"
+        self.proto = cfg.arm == "proto_coe"
 
         # cell pool: row i of U / W_gate / V is cell i  (d_cell = 1)
         if pool is None:
@@ -111,6 +112,13 @@ class DynamicCircuitFFN(nn.Module):
             for p in (self.gate_query, self.cell_keys):
                 p.is_router = True
             self.cell_keys.no_weight_decay = True    # idle cells get no gradient; do not shrink their keys
+        if self.proto:
+            # learnable prototype-cell affinity S = cos(P_g, K_i) / proto_temp  [G, N]
+            self.P_proto = nn.Parameter(torch.empty(G, cfg.proto_dim))
+            self.K_cell = nn.Parameter(torch.empty(N, cfg.proto_dim))
+            for p in (self.P_proto, self.K_cell):
+                p.is_router = True
+                p.no_weight_decay = True     # only the direction matters (cosine); non-members get no gradient
         if self.ucb:
             self.register_buffer("idle", torch.zeros(N))                  # regroups spent outside every circuit
             self.register_buffer("regroup_count", torch.zeros((), dtype=torch.long))
@@ -173,7 +181,15 @@ class DynamicCircuitFFN(nn.Module):
             self.cell_keys.normal_(0.0, 1.0 / math.sqrt(cfg.gated_key_dim), generator=generator)
         if self.ucb:
             self.idle.zero_(); self.regroup_count.zero_()
-        if self.gcfg.init_disjoint:
+        if self.proto:
+            self.P_proto.normal_(0.0, 1.0, generator=generator)
+            self.K_cell.normal_(0.0, 1.0, generator=generator)
+            # initial M = the same overlapping top-m assignment as a regroup, on S at init
+            score = self.proto_affinity()
+            taken = self._assign(score, self.m, self.share_penalty_at(0.0), generator,
+                                 score.clamp_min(0).mean().clamp_min(1e-8))
+            self.M.copy_(torch.stack([taken[g].nonzero().squeeze(1) for g in range(self.G)]))
+        elif self.gcfg.init_disjoint:
             perm = torch.randperm(self.N, generator=generator)
             idx = (torch.arange(self.G * self.m) % self.N).view(self.G, self.m)   # wraps when G*m > N
             self.M.copy_(perm[idx].sort(dim=1).values)
@@ -196,6 +212,7 @@ class DynamicCircuitFFN(nn.Module):
         Wg = self.W_gate[Mf].view(G, m, d)
         Vg = self.V[Mf].view(G, m, d)
 
+        ste = self._proto_ste() if self.proto else None      # [G, m], forward value exactly 1.0
         x = x0f
         lb_total = x0f.new_zeros((), dtype=torch.float32)
         order = list(range(C))[::-1] if self.swap_rounds else list(range(C))
@@ -226,7 +243,7 @@ class DynamicCircuitFFN(nn.Module):
             flat_w = topv.reshape(-1) * self.gate_mult     # G * s_{t,g}: expected weight 1 per circuit
             sort_idx = torch.argsort(flat_c, stable=True)
             delta = self._run_circuits(x, flat_tok[sort_idx], flat_w[sort_idx], flat_c[sort_idx],
-                                       counts.long(), Wg, Ug, Vg)
+                                       counts.long(), Wg, Ug, Vg, self.M, 0, ste)
             x = x + delta / math.sqrt(C)
 
         if self.training and C >= 2 and k == 1 and not self.swap_rounds:
@@ -234,14 +251,19 @@ class DynamicCircuitFFN(nn.Module):
             self._joint += torch.bincount(j, minlength=G * G).view(G, G).float()
 
         y_minus_x0 = (x - x0f) + self.shared(x0f)   # y - x^(0); the block adds this to the residual
-        return y_minus_x0.view(B, T, d), lb_total / C
+        lb = lb_total / C
+        if self.proto:
+            lb = lb + self.cfg.proto_div_coef * self.proto_div()
+        return y_minus_x0.view(B, T, d), lb
 
-    def _run_circuits(self, x, tok_sorted, w_sorted, circ_sorted, counts, Wg, Ug, Vg):
-        """sum over selected circuits of w * Circuit_g(x), scattered back to tokens. [n, d]"""
+    def _run_circuits(self, x, tok_sorted, w_sorted, circ_sorted, counts, Wg, Ug, Vg, Mt, off, ste=None):
+        """sum over selected circuits of w * Circuit_g(x), scattered back to tokens. [n, d]
+        Mt: membership table used this round [G, m]; off: offset of this round's block in the statistics
+        buffers; ste: proto_coe straight-through gate [G, m] (value 1.0)."""
         G, d = self.G, self.d
         n_slots = tok_sorted.numel()
         cap = int(counts.max()) if n_slots else 0
-        stats = self.collect_stats and self.training
+        stats = self.collect_stats and self.training and not self.proto   # proto_coe regroups from S, not A
         delta = torch.zeros_like(x)
         if self.cfg.circuit_dispatch == "batched" and 0 < cap * G <= self.cfg.bmm_max_pad * n_slots:
             self.last_impl = "batched"
@@ -249,11 +271,16 @@ class DynamicCircuitFFN(nn.Module):
             rank = torch.arange(n_slots, device=x.device) - starts[circ_sorted]      # slot inside its circuit
             Xp = x.new_zeros(G, cap, d).index_put((circ_sorted, rank), x[tok_sorted])   # [G, cap, d], zero-padded
             h = F.silu(torch.bmm(Xp, Wg.transpose(1, 2))) * torch.bmm(Xp, Ug.transpose(1, 2))   # [G, cap, m]
-            hg = h * self._cell_gate(Xp, self.cell_keys[self.M]) if self.gated else h
+            if self.gated:
+                hg = h * self._cell_gate(Xp, self.cell_keys[Mt])
+            elif ste is not None:
+                hg = h * ste[:, None, :].to(h.dtype)
+            else:
+                hg = h
             out = torch.bmm(hg, Vg)[circ_sorted, rank]                                # [n_slots, d]
             delta.index_add_(0, tok_sorted, (out * w_sorted[:, None].to(out.dtype)).to(delta.dtype))
             if stats:
-                self._collect_batched(Xp.detach(), h.detach(), counts)
+                self._collect_batched(Xp.detach(), h.detach(), counts, Mt, off)
             return delta
         self.last_impl = "loop"
         bounds = counts.cumsum(0).tolist()
@@ -265,11 +292,16 @@ class DynamicCircuitFFN(nn.Module):
             toks = tok_sorted[start:end]
             xs = x[toks]                                                # [n_g, d]
             h = F.silu(xs @ Wg[g].t()) * (xs @ Ug[g].t())               # [n_g, m]
-            hg = h * self._cell_gate(xs, self.cell_keys[self.M[g]]) if self.gated else h
+            if self.gated:
+                hg = h * self._cell_gate(xs, self.cell_keys[Mt[g]])
+            elif ste is not None:
+                hg = h * ste[g].to(h.dtype)
+            else:
+                hg = h
             out = hg @ Vg[g]                                            # [n_g, d]
             delta.index_add_(0, toks, (out * w_sorted[start:end, None].to(out.dtype)).to(delta.dtype))
             if stats:
-                self._collect(g, xs.detach(), h.detach())
+                self._collect(g, xs.detach(), h.detach(), Mt, off)
             start = end
         return delta
 
@@ -283,15 +315,39 @@ class DynamicCircuitFFN(nn.Module):
             w = torch.zeros_like(score).scatter(-1, top.indices, torch.softmax(top.values, -1) * self.m_active)
         return w.to(xs.dtype)
 
+    # ---- proto_coe: differentiable prototype grouping ----
+    def proto_affinity(self, cells=None):
+        """S = cos(P_g, K_i) / proto_temp in fp32. cells None -> [G, N]; cells [G, m] -> S[g, cells[g]] [G, m]."""
+        with torch.autocast(device_type=self.P_proto.device.type, enabled=False):
+            Pn = F.normalize(self.P_proto.float(), dim=-1)
+            if cells is None:
+                return Pn @ F.normalize(self.K_cell.float(), dim=-1).t() / self.cfg.proto_temp
+            Kn = F.normalize(self.K_cell[cells].float(), dim=-1)                 # [G, m, r]
+            return (Kn @ Pn[:, :, None]).squeeze(-1) / self.cfg.proto_temp
+
+    def _proto_ste(self):
+        """Straight-through gate on the members' hidden units. The plan's (1 - sig).detach() + sig equals 1 only
+        up to rounding; 1 + (sig - sig.detach()) has the same gradient d sig / dS and is exactly 1.0 forward
+        (x - x == 0 exactly), so outputs, scale and the batched / loop equivalence are untouched."""
+        sig = torch.sigmoid(self.proto_affinity(self.M))
+        return 1.0 + (sig - sig.detach())
+
+    def proto_div(self):
+        """||norm(P) norm(P)^T - I||_F^2 / G: 0 when the G prototypes are orthogonal (needs proto_dim >= G)."""
+        with torch.autocast(device_type=self.P_proto.device.type, enabled=False):
+            Pn = F.normalize(self.P_proto.float(), dim=-1)
+            gram = Pn @ Pn.t()
+            return (gram - torch.eye(self.G, device=gram.device)).square().sum() / self.G
+
     @torch.no_grad()
-    def _collect_batched(self, Xp, h, counts):
+    def _collect_batched(self, Xp, h, counts, Mt, off=0):
         """Same statistics as _collect, for all circuits at once (padded rows are zero and excluded)."""
         G, N = self.G, self.N
         dev = Xp.device
         valid = counts > 0
         gi = torch.arange(G, device=dev)[:, None]
         a_mem = h.float().abs().sum(1) / counts.clamp_min(1)[:, None].float()     # [G, m]
-        idx = (gi * N + self.M)[valid].reshape(-1)
+        idx = (off + gi * N + Mt)[valid].reshape(-1)
         self._stat_sum.index_add_(0, idx, a_mem[valid].reshape(-1))
         self._stat_cnt.index_add_(0, idx, torch.ones_like(idx, dtype=torch.float32))
         nc, S = self.gcfg.stats_candidates, self.gcfg.stats_tokens_per_circuit
@@ -302,17 +358,17 @@ class DynamicCircuitFFN(nn.Module):
         cand = torch.randint(0, N, (nc,), device=dev)
         hc = F.silu(Xs @ self.W_gate[cand].t().to(Xs.dtype)) * (Xs @ self.U[cand].t().to(Xs.dtype))   # [G, S, nc]
         a_c = hc.float().abs().mean(1)                                            # [G, nc]
-        idx = (gi * N + cand[None])[valid].reshape(-1)
+        idx = (off + gi * N + cand[None])[valid].reshape(-1)
         self._stat_sum.index_add_(0, idx, a_c[valid].reshape(-1))
         self._stat_cnt.index_add_(0, idx, torch.ones_like(idx, dtype=torch.float32))
 
     # ---- co-activation statistics (spec 2.1 step 1, no grad) ----
     @torch.no_grad()
-    def _collect(self, g, xs, h):
+    def _collect(self, g, xs, h, Mt, off=0):
         N = self.N
         # members: activation strength a_i = |SiLU(x.w_gate_i) * (x.u_i)| is already in h
         a_mem = h.float().abs().mean(0)                                     # [m]
-        idx = g * N + self.M[g]
+        idx = off + g * N + Mt[g]
         self._stat_sum.index_add_(0, idx, a_mem)
         self._stat_cnt.index_add_(0, idx, torch.ones_like(a_mem))
         # random candidate cells (so non-members can earn their way into circuit g)
@@ -325,17 +381,17 @@ class DynamicCircuitFFN(nn.Module):
         cand = torch.randint(0, N, (nc,), device=xs.device)
         hc = F.silu(xs @ self.W_gate[cand].t().to(xs.dtype)) * (xs @ self.U[cand].t().to(xs.dtype))
         a_c = hc.float().abs().mean(0)
-        idx = g * N + cand
+        idx = off + g * N + cand
         self._stat_sum.index_add_(0, idx, a_c)
         self._stat_cnt.index_add_(0, idx, torch.ones_like(a_c))
 
     @torch.no_grad()
     def commit_stats(self):
         """Fold this step's accumulated activations into the EMA matrix A (call once per optimizer step)."""
-        cnt = self._stat_cnt.view(self.G, self.N)
+        cnt = self._stat_cnt.view_as(self.A)
         seen = cnt > 0
         if seen.any():
-            mean = self._stat_sum.view(self.G, self.N) / cnt.clamp_min(1)
+            mean = self._stat_sum.view_as(self.A) / cnt.clamp_min(1)
             dcy = self.gcfg.ema_decay
             self.A[seen] = dcy * self.A[seen] + (1 - dcy) * mean[seen]
             self.A_obs[seen] += 1
@@ -359,27 +415,21 @@ class DynamicCircuitFFN(nn.Module):
             return g.share_penalty_final + (g.share_penalty - g.share_penalty_final) * 0.5 * (1 + math.cos(math.pi * p))
         raise ValueError(g.share_penalty_schedule)
 
-    def regroup(self, generator=None, progress=0.0):
-        G, m, N = self.G, self.m, self.N
-        sp = self.share_penalty_at(progress)
-        if self.ucb and self.gcfg.ucb_share_penalty is not None:
-            sp = self.gcfg.ucb_share_penalty
+    @torch.no_grad()
+    def _assign(self, score, n_pick, sp, generator, scale, blocked=None):
+        """Overlapping round-robin top-n_pick per circuit on score [G, N]. Circuits take turns (random order each
+        round) picking `assign_chunk` cells, so no circuit can grab all the hot cells before the caps kick in.
+        max_overlap / share_penalty count only the memberships picked here; blocked [G, N] cells are never picked.
+        Returns the bool mask [G, N] of picked cells."""
+        G, N = score.shape
         rmax, pen, chunk = self.gcfg.max_overlap, self.gcfg.overlap_penalty, self.gcfg.assign_chunk
-        score = self.affinity()
-        scale = score.clamp_min(0).mean().clamp_min(1e-8)
-        if self.ucb:      # exploration bonus for cells that sat outside every circuit
-            bonus = self.gcfg.ucb_explore_coef * torch.sqrt(
-                math.log(float(self.regroup_count) + 2) * self.idle) * scale
-            score = score + bonus[None, :]
         counts = torch.zeros(N, device=score.device)
         taken = torch.zeros(G, N, dtype=torch.bool, device=score.device)
         filled = [0] * G
-        # circuits take turns (random order each round) picking `chunk` cells -> no circuit
-        # can grab all the hot cells before the cap kicks in
-        while min(filled) < m:
+        while min(filled) < n_pick:
             order = torch.randperm(G, generator=generator).tolist()
             for g in order:
-                need = min(chunk, m - filled[g])
+                need = min(chunk, n_pick - filled[g])
                 if need == 0:
                     continue
                 s = score[g].clone()
@@ -391,10 +441,27 @@ class DynamicCircuitFFN(nn.Module):
                 if sp > 0:
                     s = s - sp * counts * scale
                 s[taken[g]] = -float("inf")
+                if blocked is not None:
+                    s[blocked[g]] = -float("inf")
                 pick = s.topk(need).indices
                 taken[g, pick] = True
                 counts[pick] += 1
                 filled[g] += need
+        return taken
+
+    @torch.no_grad()
+    def regroup(self, generator=None, progress=0.0):
+        G, m, N = self.G, self.m, self.N
+        sp = self.share_penalty_at(progress)
+        if self.ucb and self.gcfg.ucb_share_penalty is not None:
+            sp = self.gcfg.ucb_share_penalty
+        score = self.proto_affinity() if self.proto else self.affinity()
+        scale = score.clamp_min(0).mean().clamp_min(1e-8)
+        if self.ucb:      # exploration bonus for cells that sat outside every circuit
+            bonus = self.gcfg.ucb_explore_coef * torch.sqrt(
+                math.log(float(self.regroup_count) + 2) * self.idle) * scale
+            score = score + bonus[None, :]
+        taken = self._assign(score, m, sp, generator, scale)
         new_M = torch.stack([taken[g].nonzero().squeeze(1) for g in range(G)])   # sorted indices
         old_M = self.M.clone()
         churn = self._churn(old_M, new_M)
@@ -417,8 +484,18 @@ class DynamicCircuitFFN(nn.Module):
     # ---- structural metrics (spec 3.2) ----
     @torch.no_grad()
     def structure_metrics(self):
+        out = self._table_metrics(self.M)
+        if self.proto:
+            Pn = F.normalize(self.P_proto.float(), dim=-1)
+            cos = Pn @ Pn.t()
+            out["proto_div"] = float(self.proto_div())
+            out["proto_max_cos"] = float(cos[~torch.eye(self.G, dtype=torch.bool, device=cos.device)].max())
+        return out
+
+    @torch.no_grad()
+    def _table_metrics(self, Mt):
         G, N, m = self.G, self.N, self.m
-        B = torch.zeros(G, N, device=self.M.device).scatter_(1, self.M, 1.0)
+        B = torch.zeros(G, N, device=Mt.device).scatter_(1, Mt, 1.0)
         inter = B @ B.t()
         union = 2 * m - inter
         jac = inter / union
