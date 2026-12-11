@@ -1,9 +1,7 @@
 == 1. parameter counts (full size) ==
 dense (Std-Transformer)          total 123.55M  non-emb 84.95M  cell pool 0.00M  routers 0  active cells/token/layer 0
-dense_iso layers [4,8]           total 120.01M  non-emb 81.41M  cell pool 0.00M  routers 0  active cells/token/layer 0
-   FFN width by layer: [2048, 2048, 2048, 2048, 1280, 2048, 2048, 2048, 1280, 2048, 2048, 2048]
-dense_iso layers [1,3,5,7,9,11]  total 112.93M  non-emb 74.34M  cell pool 0.00M  routers 0  active cells/token/layer 0
-   FFN width by layer: [2048, 1280, 2048, 1280, 2048, 1280, 2048, 1280, 2048, 1280, 2048, 1280]
+dense_iso (12 layers x 1280)     total 102.32M  non-emb 63.72M  cell pool 0.00M  routers 0  active cells/token/layer 0
+   FFN width by layer: [1280, 1280, 1280, 1280, 1280, 1280, 1280, 1280, 1280, 1280, 1280, 1280]
 dyn_coe layers [4,8]             total 190.89M  non-emb 152.29M  cell pool 75.50M  routers 98304  active cells/token/layer 1024
 dyn_coe layers [1,3,5,7,9,11]    total 325.57M  non-emb 286.97M  cell pool 226.49M  routers 294912  active cells/token/layer 1024
 peer_free layers [4,8]           total 191.59M  non-emb 153.00M  cell pool 75.50M  routers 802816  active cells/token/layer 1024
@@ -14,118 +12,33 @@ peer_free vs dyn_coe total params, layers [1,3,5,7,9,11]: +0.65%
 == 2. full-size dyn_coe forward/backward (B=2, T=64, CPU) ==
 U/W_gate/V: (16384, 768)  M: (32, 512)  A: (32, 16384)  routers: [(768, 32), (768, 32)]
 init std  U 0.03609  W_gate 0.03608  V 0.001127  (spec: 1/sqrt(d)=0.03608, 1/sqrt(C*k*m*d)=0.001128)
-logits (2, 64, 50257)  loss 11.0248 (ln V = 10.8249)  lb 1.2891  fwd+bwd 8.4s
-grad norms: {'backbone': 33.71865, 'circuit_router': 1.06884, 'cell_pool': 41.09108}
-cells with gradient: 16384 / members 16384
-A entries observed after 1 step: 65132 / 524288
--- same step with circuit_gate_mult=1.0 (the pre-review gate, s_{t,g} ~ 1/G) --
-grad norms (gate x1, old): {'backbone': 29.85931, 'circuit_router': 0.0414, 'cell_pool': 1.08872}
-grad norms (gate x G, new): {'backbone': 33.71865, 'circuit_router': 1.06884, 'cell_pool': 41.09108}
+logits (2, 64, 50257)  loss 10.9933 (ln V = 10.8249)  lb 1.3614  fwd+bwd 8.7s
+grad norms: {'backbone': 34.70223, 'circuit_router': 1.14203, 'cell_pool': 41.4771}
+cells with gradient: 15872 / members 16384
+A entries observed after 1 step: 64628 / 524288
+-- same step with gate_scale_by_g=False (the pre-review gate, s_{t,g} ~ 1/G) --
+grad norms (gate x1, old): {'backbone': 27.71033, 'circuit_router': 0.06104, 'cell_pool': 1.11702}
+grad norms (gate x G, new): {'backbone': 34.70223, 'circuit_router': 1.14203, 'cell_pool': 41.4771}
 
 == 3. regroup invariants (full-size layer, random affinities) ==
-regroup: {'membership_churn_rate': 0.968994140625, 'share_penalty': 1.0} {'circuit_overlap_jaccard': 0.0035890720319002867, 'circuit_overlap_jaccard_adj': 0.0034644263796508312, 'circuit_overlap_jaccard_max': 0.02093718759715557, 'cell_coverage_frac': 0.945068359375, 'cell_max_overlap': 4}
+regroup: {'membership_churn_rate': 0.96771240234375, 'share_penalty': 1.0} {'circuit_overlap_jaccard': 0.0035889269784092903, 'circuit_overlap_jaccard_adj': 0.0037992503494024277, 'circuit_overlap_jaccard_max': 0.01890547201037407, 'cell_coverage_frac': 0.945068359375, 'cell_max_overlap': 4}
 
 == 4. small dyn_coe training on synthetic Markov data (optimal loss ln 4 = 1.386) ==
-[params] {'total': 1344640, 'non_embedding': 1279104, 'cell_pool': 786432, 'circuit_router': 8192, 'active_cells_per_token_per_layer': 128}
-step     0 [A] loss 6.2568 lb 1.0027 gn(bb/rt/cell) 1.181/0.083/1.313 clip 0.566 jac 0.000 cov 1.000 tok/s 4167
-step    40 [A] loss 3.1196 lb 1.0079 gn(bb/rt/cell) 0.629/0.120/0.668 clip 1.000 jac 0.002 cov 0.969 churn 0.803 tok/s 15684
-step    80 [A] loss 1.9225 lb 1.0033 gn(bb/rt/cell) 0.674/0.188/0.744 clip 0.979 jac 0.003 cov 0.956 churn 0.715 tok/s 15329
-step   120 [A] loss 1.8075 lb 1.0043 gn(bb/rt/cell) 0.716/0.219/0.721 clip 0.962 jac 0.004 cov 0.941 churn 0.715 tok/s 15951
-step   160 [A] loss 1.7743 lb 1.0075 gn(bb/rt/cell) 0.732/0.172/0.683 clip 0.984 jac 0.004 cov 0.943 churn 0.721 tok/s 15685
-step   200 [A] loss 1.6059 lb 1.0018 gn(bb/rt/cell) 0.670/0.136/0.582 clip 1.000 jac 0.004 cov 0.935 churn 0.744 tok/s 17234
-[eval] {'step': 200, 'val_loss': 1.750355863571167, 'val_ppl': 5.75665089388611, 'val_loss_swapped_rounds': 1.9560341238975525, 'swap_penalty': 0.2056782603263856}
-step   240 [A] loss 1.6288 lb 1.0025 gn(bb/rt/cell) 0.694/0.131/0.550 clip 1.000 jac 0.004 cov 0.940 churn 0.733 tok/s 15244
-step   280 [B] loss 1.5720 lb 1.0042 gn(bb/rt/cell) 0.682/0.098/0.536 clip 1.000 jac 0.004 cov 0.940 tok/s 16684
-step   320 [B] loss 1.5130 lb 1.0012 gn(bb/rt/cell) 0.656/0.081/0.495 clip 1.000 jac 0.004 cov 0.940 tok/s 18942
-step   360 [B] loss 1.4728 lb 1.0018 gn(bb/rt/cell) 0.591/0.072/0.474 clip 1.000 jac 0.004 cov 0.940 tok/s 19421
-step   399 [B] loss 1.4612 lb 1.0003 gn(bb/rt/cell) 0.652/0.114/0.477 clip 1.000 jac 0.004 cov 0.940 tok/s 19853
-[eval] {'step': 399, 'val_loss': 1.4534384727478027, 'val_ppl': 4.277798348763452, 'val_loss_swapped_rounds': 1.7559977531433106, 'swap_penalty': 0.30255928039550795}
-train loss 6.257 -> 1.461; final val 1.453
-churn per regroup: [0.8032, 0.7153, 0.7153, 0.7212, 0.7441, 0.7334]
+[params] {'total': 1344640, 'non_embedding': 1279104, 'cell_pool': 786432, 'circuit_router': 8192, 'ffn_hidden_per_layer': [256, 160, 256, 160], 'active_cells_per_token_per_layer': 128}
+step     0 [A] loss 6.2568 lb 1.0027 gn(bb/rt/cell) 1.181/0.083/1.313 clip 0.566 jac 0.000 cov 1.000 tok/s 9597
+step    40 [A] loss 3.1196 lb 1.0079 gn(bb/rt/cell) 0.629/0.120/0.668 clip 1.000 jac 0.002 cov 0.975 churn 0.796 tok/s 10502
+step    80 [A] loss 1.9515 lb 1.0043 gn(bb/rt/cell) 0.730/0.237/0.778 clip 0.915 jac 0.003 cov 0.958 churn 0.711 tok/s 10142
+step   120 [A] loss 1.8287 lb 1.0034 gn(bb/rt/cell) 0.706/0.208/0.699 clip 0.985 jac 0.004 cov 0.940 churn 0.709 tok/s 10651
+step   160 [A] loss 1.7499 lb 1.0031 gn(bb/rt/cell) 0.709/0.153/0.645 clip 1.000 jac 0.004 cov 0.939 churn 0.687 tok/s 10309
+step   200 [A] loss 1.6562 lb 1.0024 gn(bb/rt/cell) 0.706/0.134/0.578 clip 1.000 jac 0.004 cov 0.938 churn 0.761 tok/s 10904
+[eval] {'step': 200, 'val_loss': 1.7320471048355102, 'val_ppl': 5.652212745358615, 'val_loss_swapped_rounds': 2.0694815635681154, 'swap_penalty': 0.33743445873260525}
+step   240 [A] loss 1.6219 lb 1.0038 gn(bb/rt/cell) 0.681/0.141/0.556 clip 1.000 jac 0.004 cov 0.935 churn 0.741 tok/s 9807
+step   280 [B] loss 1.5677 lb 1.0029 gn(bb/rt/cell) 0.671/0.102/0.544 clip 1.000 jac 0.004 cov 0.935 tok/s 11014
+step   320 [B] loss 1.5070 lb 1.0017 gn(bb/rt/cell) 0.662/0.095/0.501 clip 1.000 jac 0.004 cov 0.935 tok/s 13264
+step   360 [B] loss 1.4707 lb 1.0016 gn(bb/rt/cell) 0.587/0.070/0.469 clip 1.000 jac 0.004 cov 0.935 tok/s 12574
+step   399 [B] loss 1.4564 lb 1.0003 gn(bb/rt/cell) 0.636/0.074/0.482 clip 1.000 jac 0.004 cov 0.935 tok/s 12775
+[eval] {'step': 399, 'val_loss': 1.454254400730133, 'val_ppl': 4.2812901484738015, 'val_loss_swapped_rounds': 1.7860515832901, 'swap_penalty': 0.33179718255996704}
+train loss 6.257 -> 1.456; final val 1.454
+churn per regroup: [0.7964, 0.7109, 0.709, 0.6865, 0.7607, 0.7412]
 
 == 5. control arms, 60 steps each ==
-dyn_flat {'loss_first': 6.2593, 'loss_last': 2.6824, 'rounds': 1, 'k_grp': 2, 'params': 1340544}
-coe_fixed {'loss_first': 6.2568, 'loss_last': 2.4379, 'rounds': 2, 'k_grp': 1, 'params': 1344640}
-peer_free {'loss_first': 6.2596, 'loss_last': 2.3543, 'rounds': 2, 'k_grp': 1, 'params': 1406080}
-dense {'loss_first': 6.276, 'loss_last': 2.4979, 'rounds': 2, 'k_grp': 1, 'params': 722048}
-dense_iso {'loss_first': 6.2743, 'loss_last': 2.5397, 'rounds': 2, 'k_grp': 1, 'params': 648320}
-
-== 6. PEER-CoE-Free checks ==
-product-key top-k == brute-force top-k over all cells: True; lb at init 1.0105 (1.0 = balanced)
-full-size peer_free: loss 10.9480 lb 2.5832 fwd+bwd 4.5s  grad norms {'backbone': 29.79324, 'circuit_router': 0.47825, 'cell_pool': 13.57421}  cells with gradient 14894 / picked 14894 / N 16384
-
--- same 400-step synthetic run as section 4, arm peer_free --
-[params] {'total': 1406080, 'non_embedding': 1340544, 'cell_pool': 786432, 'circuit_router': 69632, 'active_cells_per_token_per_layer': 128}
-step     0 [A] loss 6.2596 lb 1.0178 gn(bb/rt/cell) 1.142/0.109/1.220 clip 0.597 cov 1.000 tok/s 3497
-step    40 [A] loss 3.0066 lb 1.0429 gn(bb/rt/cell) 0.566/0.116/0.654 clip 1.000 cov 1.000 tok/s 3930
-step    80 [A] loss 1.7338 lb 1.0888 gn(bb/rt/cell) 0.593/0.192/0.742 clip 1.000 cov 1.000 tok/s 4183
-step   120 [A] loss 1.6751 lb 1.1311 gn(bb/rt/cell) 0.564/0.180/0.695 clip 1.000 cov 1.000 tok/s 3802
-step   160 [A] loss 1.6436 lb 1.1443 gn(bb/rt/cell) 0.522/0.142/0.671 clip 1.000 cov 1.000 tok/s 3755
-step   200 [A] loss 1.5391 lb 1.1671 gn(bb/rt/cell) 0.492/0.092/0.609 clip 1.000 cov 1.000 tok/s 4024
-[eval] {'step': 200, 'val_loss': 1.5471340537071228, 'val_ppl': 4.697986692794794, 'val_loss_swapped_rounds': 2.4653435945510864, 'swap_penalty': 0.9182095408439637}
-step   240 [A] loss 1.5563 lb 1.1723 gn(bb/rt/cell) 0.504/0.209/0.714 clip 1.000 cov 1.000 tok/s 3758
-step   280 [B] loss 1.4944 lb 1.1765 gn(bb/rt/cell) 0.490/0.081/0.604 clip 1.000 cov 1.000 tok/s 3942
-step   320 [B] loss 1.4671 lb 1.1636 gn(bb/rt/cell) 0.456/0.048/0.592 clip 1.000 cov 1.000 tok/s 3998
-step   360 [B] loss 1.4421 lb 1.1617 gn(bb/rt/cell) 0.410/0.038/0.557 clip 1.000 cov 1.000 tok/s 3963
-step   399 [B] loss 1.4363 lb 1.1519 gn(bb/rt/cell) 0.436/0.045/0.583 clip 1.000 cov 1.000 tok/s 3956
-[eval] {'step': 399, 'val_loss': 1.4305328011512757, 'val_ppl': 4.180926200887325, 'val_loss_swapped_rounds': 3.116390037536621, 'swap_penalty': 1.6858572363853452}
-{
- "dyn_coe": {
-  "loss_last": 1.4612,
-  "val_loss": 1.4534,
-  "swap_penalty": 0.3026,
-  "tokens_per_s_cpu": 17003
- },
- "peer_free": {
-  "loss_last": 1.4363,
-  "val_loss": 1.4305,
-  "swap_penalty": 1.6859,
-  "tokens_per_s_cpu": 3931,
-  "cell_coverage_frac_last_window": 1.0,
-  "router_usage_entropy": [
-   0.9779,
-   0.9688
-  ]
- }
-}
-
-== 7. code-review checks ==
-bmm vs loop: {'dyn_coe': {'out_max_abs_diff': 0.0, 'grad_rel_diff_max': 0.0, 'router_grad_rel_diff': 0.0, 'member_stats_max_diff': 0.0}, 'dyn_flat': {'out_max_abs_diff': 0.0, 'grad_rel_diff_max': 0.0, 'router_grad_rel_diff': 0.0, 'member_stats_max_diff': 0.0}}
-share_penalty cosine 1.0 -> 0.3 at p = 0, .25, .5, .75, 1: [1.0, 0.897, 0.65, 0.403, 0.3]
-
--- section 4 run again with circuit_gate_mult=1.0 (pre-review gate) --
-{
- "old_gate_x1": {
-  "loss_last": 1.4459,
-  "val_loss": 1.4393,
-  "swap_penalty": 0.0152,
-  "cell_pool_grad_norm": 0.3358,
-  "circuit_router_grad_norm": 0.0322,
-  "cell_coverage_frac": 0.8135,
-  "circuit_overlap_jaccard": 0.0158,
-  "mean_cell_pool_grad_norm": 0.351,
-  "mean_router_grad_norm": 0.049
- },
- "new_gate_xG": {
-  "loss_last": 1.4612,
-  "val_loss": 1.4534,
-  "swap_penalty": 0.3026,
-  "cell_pool_grad_norm": 0.4766,
-  "circuit_router_grad_norm": 0.1137,
-  "cell_coverage_frac": 0.9404,
-  "circuit_overlap_jaccard": 0.0041,
-  "mean_cell_pool_grad_norm": 0.6583,
-  "mean_router_grad_norm": 0.1284
- },
- "peer_free": {
-  "swap_penalty": 1.6859,
-  "cell_pool_grad_norm": 0.5835,
-  "circuit_router_grad_norm": 0.0453,
-  "cell_coverage_frac": 1.0,
-  "mean_cell_pool_grad_norm": 0.6945,
-  "mean_router_grad_norm": 0.1139
- }
-}
-
-ALL SMOKE CHECKS PASSED
-EXIT 0

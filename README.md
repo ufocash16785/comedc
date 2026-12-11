@@ -9,9 +9,11 @@
 | `config.py` | 所有超參數。標 `# SPEC` 的是規格書數值，標 `# DEFAULT` 的是規格書沒定、我自選的預設值 |
 | `model.py` | 骨幹（12 層 Pre-Norm、RMSNorm、RoPE、tied embedding）、`DynamicCircuitFFN`（細胞池、重疊成員表 M、C 輪獨立路由接力、共享專家、EMA 共激活、可重疊 top-m 重組、結構指標）、`PeerFreeFFN`（PEER-CoE-Free 對照組） |
 | `train.py` | 訓練迴圈：LB 損失從第 1 步起、梯度範數分組（backbone / circuit_router / cell_pool / clip_scale）、Phase A 每 T=200 步重組、Phase B 凍結 M、驗證時另測「交換 Step 1/2 順序」的掉分 |
+| `continual.py` | Stage 2 持續學習：交集保護濾網 `select_editable_cells`、稀疏編輯器與逐段撤銷帳本 `SparseAtomicEditor` |
 | `smoke_test.py` | CPU 冒煙測試 |
+| `tests/` | pytest：參數與算力稽核、batched 與 loop 等價、三個變體、持續學習帳本 |
 | `smoke_results/` | 冒煙測試的輸出（log、JSON 報告、逐步 log.jsonl；`log_peer_free.jsonl` 是 PEER-CoE-Free 的 400 步紀錄；`log_gate_x1_before_fix.jsonl` 與 `report_before_review_fix.json` 是門控修正前的對照）；`coverage_sweep.md` 是覆蓋率實驗 |
-| `experiments/` | 覆蓋率實驗：`make_data.py` 產生資料，`sweep.py` 跑一組，`results*.jsonl` 是結果 |
+| `experiments/` | `make_data.py` 產生資料，`sweep.py` 跑一組覆蓋率實驗，`variants_400.py` 跑任一手臂 400 步，`fullsize_audit.py` 算全尺寸參數與乘加量，`results*.jsonl` 是結果 |
 
 ## 執行
 
@@ -26,15 +28,21 @@ python train.py --arm dyn_flat   # C=1, Top-2
 python train.py --arm coe_fixed  # 不重疊、不重組
 python train.py --arm peer_free  # PEER-CoE-Free：每輪自由挑 512 顆單細胞，無電路
 python train.py --arm dense      # Std-Transformer（每層 FFN 寬 2048，骨幹基準）
-python train.py --arm dense_iso  # Std-Transformer，同活躍算力：CoME 那幾層的 FFN 寬 1280，其餘 2048
+python train.py --arm dense_iso  # Std-Transformer，12 層 FFN 都寬 1280（= CoME 單層活躍寬度）
+# 變體
+python train.py --arm dyn_coe_ucb    # 重組時給閒置細胞 UCB 探索加分
+python train.py --arm unipool_coe    # 所有 CoME 層共用一個 32,768 顆的細胞池
+python train.py --arm dyn_coe_gated  # 電路 768 顆，每 token 再挑 512 顆
 # share_penalty 隨步數衰減（預設 constant 1.0，不衰減）
 python train.py --come_layers 4,8 --share_penalty_schedule cosine --share_penalty_final 0.3
-# 其他：--lr（預設 3e-4）、--share_penalty、--circuit_impl bmm|loop
+# 其他：--lr（預設 3e-4）、--share_penalty、--circuit_dispatch loop|batched
+# 測試
+pytest -v tests/
 # 不給 --train_bin 時用合成馬可夫資料（只適合除錯）
 python smoke_test.py
 ```
 
-log 寫在 `runs/come_v2/log.jsonl`，每筆含 `loss, lb_loss, backbone_grad_norm, circuit_router_grad_norm, cell_pool_grad_norm, clip_scale, circuit_impl, circuit_overlap_jaccard, cell_coverage_frac, membership_churn_rate, router_usage_entropy, cross_round_asymmetry, tokens_per_s`；評估筆含 `val_loss, val_ppl, swap_penalty`。
+log 寫在 `runs/come_v2/log.jsonl`，每筆含 `loss, lb_loss, backbone_grad_norm, circuit_router_grad_norm, cell_pool_grad_norm, clip_scale, circuit_dispatch, circuit_overlap_jaccard, cell_coverage_frac, membership_churn_rate, router_usage_entropy, cross_round_asymmetry, tokens_per_s`；評估筆含 `val_loss, val_ppl, swap_penalty`。
 
 ## 對規格書的解讀
 
@@ -56,7 +64,7 @@ log 寫在 `runs/come_v2/log.jsonl`，每筆含 `loss, lb_loss, backbone_grad_no
 
 **問題**：路由 softmax 在 G=32 條電路上，初始時 s_{t,g} ≈ 1/32，舊版直接把電路輸出乘上 s，所以每條電路的輸出被縮小約 32 倍。PEER 對照組的細胞權重是 `k · softmax`（平均每顆 1），兩組尺度差了 G 倍，梯度也一樣差：電路細胞和路由器幾乎學不動，交換 Step 1/2 順序也幾乎不掉分（0.015）。
 
-**修正**：門控改成 `G · s_{t,g}`（`circuit_gate_mult`，預設 None = G）。均勻路由時期望權重 1，與 PEER 同尺度，也不隨 G 改變。設 `circuit_gate_mult=1.0` 可回到舊版。dyn_flat 的 Top-2 兩條權重合計約 2，與 PEER 每輪 512 顆的總權重一致。
+**修正**：門控改成 `G · s_{t,g}`（`gate_scale_by_g=True`，預設）。均勻路由時期望權重 1，與 PEER 同尺度，也不隨 G 改變。設 `gate_scale_by_g=False` 可回到舊版；`circuit_gate_mult` 可直接指定倍數，優先於開關。dyn_flat 的 Top-2 兩條權重合計約 2，與 PEER 每輪 512 顆的總權重一致。
 
 **V 初始化要不要再改？不用。** V 的 std `1/√(C·k·m·d)` 本身就是規格書值，兩組完全相同。舊版的「雙重衰減」是 V 的 1/√(C·k·m) 再乘上 1/G 的門控；乘回 G 之後只剩 V 這一層，初始時每輪電路輸出與 PEER 同一量級（每維約 0.015，dense FFN 約 0.1），是規格書刻意的「小但非零」初始化，訓練後會長大。所以只修門控、保留規格書的 V。
 
@@ -73,11 +81,15 @@ log 寫在 `runs/come_v2/log.jsonl`，每筆含 `loss, lb_loss, backbone_grad_no
 
 修正後主組的梯度與 PEER 同一量級（初始第 1 步甚至略大；clip 1.0 會一視同仁地裁）。swap_penalty 從 0.015 升到 0.30：兩輪路由器現在真的學到了各自的分工。PEER 仍高很多，因為它每輪路由器直接決定 512 顆細胞，主組只選 32 條電路之一。
 
-**要注意的代價**：在真實文字的小模型（400 步，3 個 seed）上，門控 ×G 的 val loss 比舊門控差：同 lr 3e-3 時 2.40 vs 2.17，同 lr 1e-3 時 2.20 vs 2.10。同尺度的 PEER 是 2.22。舊門控的電路分支幾乎不起作用，小模型主要靠骨幹與共享專家，短訓練反而較好；這不能直接推到正式規模。建議 4090 第一輪同時跑預設（×G）、`circuit_gate_mult=1.0` 與 `dense_iso`，看前幾千步再決定。細節見 `smoke_results/coverage_sweep.md` 第三輪。
+**要注意的代價**：在真實文字的小模型（400 步，3 個 seed）上，門控 ×G 的 val loss 比舊門控差：同 lr 3e-3 時 2.40 vs 2.17，同 lr 1e-3 時 2.20 vs 2.10。同尺度的 PEER 是 2.22。舊門控的電路分支幾乎不起作用，小模型主要靠骨幹與共享專家，短訓練反而較好；這不能直接推到正式規模。建議 4090 第一輪同時跑預設（×G）、`gate_scale_by_g=False` 與 `dense_iso`，看前幾千步再決定。細節見 `smoke_results/coverage_sweep.md` 第三輪。
 
 ### 2. 同活躍算力的 dense 對照組 `--arm dense_iso`
 
-主組每個 CoME 層每 token 的活躍 FFN 寬度是 C·k·m + d_shared = 2·1·512 + 256 = 1280，dense 是 2048（0.625 倍）。`dense_iso` 把 CoME 那幾層換成寬 1280 的 SwiGLU（其餘層 2048），用來比「同樣活躍算力」；原本的 `dense`（全部 2048）保留當骨幹基準。寬度可用 `d_ff_iso` 指定。參數量：[4,8] 版 120.01M、奇數 6 層版 112.93M（dense 123.55M）。注意 iso 只對齊 FFN 的乘加量，主組還有路由、gather 與 scatter 的額外開銷，吞吐要另外比。
+主組每個 CoME 層每 token 的活躍 FFN 寬度是 C·k·m + d_shared = 2·1·512 + 256 = 1280，dense 是 2048（0.625 倍）。
+
+- `dense_iso`（預設 `dense_iso_scope="all"`，依 2026-12-11 的工作計畫）：12 層 FFN 都寬 1280，102.32M，FFN 乘加量是 dense 的 0.625。
+- `dense_iso_scope="come_layers"`：只有 CoME 那幾層寬 1280，其餘 2048。這才是「整個模型」與 dyn_coe 同算力（奇數 6 層時都是 0.818），只差路由那一點。
+- 原本的 `dense`（全部 2048）保留當骨幹基準。寬度可用 `d_ff_iso` 指定。iso 只對齊 FFN 的乘加量，主組還有路由、gather 與 scatter 的額外開銷，吞吐要另外比。全部數字見 `smoke_results/fullsize_audit.json`。
 
 ### 3. share_penalty 可隨步數衰減
 
@@ -87,13 +99,46 @@ log 寫在 `runs/come_v2/log.jsonl`，每筆含 `loss, lb_loss, backbone_grad_no
 
 見上方第 10 點：預設改回 3e-4。
 
-### 5. 電路 GEMM：batched GEMM 取代 G 次迴圈
+### 5. 電路 GEMM：batched 分派取代 G 次迴圈
 
-舊版每輪 `for g in range(32)` 各做 3 次小 GEMM，6 層 × 2 輪 × 32 條 = 每次前向 384 次迴圈、上千個小 kernel。新版（`circuit_impl="bmm"`，預設）把每條電路的 token 補零到最大負載 cap，整輪只用 3 次 `torch.bmm`（[G, cap, d] × [G, d, m]），再 scatter 回 token。負載太不平均時（cap·G 超過實際 token 數的 `bmm_max_pad`=4 倍）會自動退回迴圈，log 的 `circuit_impl` 會記錄用了哪一種。LB 損失讓路由接近平均，所以正常訓練時補零浪費很小。
+舊版每輪 `for g in range(32)` 各做 3 次小 GEMM，6 層 × 2 輪 × 32 條 = 每次前向 384 次迴圈、上千個小 kernel。`circuit_dispatch="batched"` 把每條電路的 token 補零到最大負載 cap，整輪只用 3 次 `torch.bmm`（[G, cap, d] × [G, d, m]），再 scatter 回 token。依 2026-12-11 的工作計畫，預設仍是 `"loop"`；4090 上請加 `--circuit_dispatch batched` 比較吞吐。負載太不平均時（cap·G 超過實際 token 數的 `bmm_max_pad`=4 倍）會自動退回迴圈，log 的 `circuit_dispatch` 記錄實際用了哪一種。
 
-驗證：同一份權重與輸入，bmm 與迴圈的輸出、所有梯度、成員共激活統計完全相同（CPU 上差值 0，冒煙測試第 7 節）。候選細胞的統計兩邊都是隨機抽樣，期望值相同，但 bmm 版一律有放回抽 64 個 token。
+驗證（`tests/test_batched_equivalence.py`）：fp32、固定種子，dyn_coe、dyn_flat、coe_fixed，含交換輪次，forward 輸出、lb_loss、x0、U、W_gate、V、routers 的梯度與迴圈的最大差都 < 1e-5（dyn_flat 最大 7e-7，其餘 0）。成員共激活統計完全相同。候選細胞的統計兩邊都是隨機抽樣，期望值相同，但 batched 版一律有放回抽 64 個 token。
 
 沒用 `torch._grouped_mm`：它需要 Hopper（SM90），4090 是 SM89。若補零浪費變大，可改寫成 Triton grouped GEMM。4090 上請比較 `--circuit_impl bmm` 與 `loop` 的 `tokens_per_s`。
+
+## 三個架構變體（2026-12-11 工作計畫第 3 階段）
+
+全部是 C=2、每輪 Top-1 電路、每層每 token 活躍 1,024 顆，用 `--arm` 切換。400 步對照見 `smoke_results/variants_smoke_summary.md`。
+
+- **`dyn_coe_ucb`（冷細胞探索）**：每個 CoME 層維護 `idle[N]`，記錄細胞連續幾次重組都不在任何電路裡（被收錄就歸 0）。重組打分加上 `ucb_explore_coef · √(log(重組次數 + 2) · idle) · scale`，預設係數 0.5，share_penalty 改用 `ucb_share_penalty`=0.3。計畫裡的 `idle_steps` 我取名 `idle`，數的是重組次數而不是訓練步數。
+- **`unipool_coe`（跨層共用細胞池）**：一個 `SharedCellPool`（`unipool_n_cells`，預設 32,768）只在模型上註冊一次，每個 CoME 層各有自己的 M、A、A_obs、routers 與共享專家。`count_params` 只算一次。log 另有 `xlayer_cell_set_jaccard`、`xlayer_circuit_best_match_jaccard`、`unipool_union_coverage`。每層 G×m = 16,384，所以單層覆蓋率上限是 50%。
+- **`dyn_coe_gated`（電路內二次稀疏）**：每條電路收 `gated_member_size`=768 顆（預設 1.5·m），每輪選 Top-1 電路後，用輕量門控 `(x·Q)·k_i`（Q ∈ R^{d×32}，每顆細胞一個 32 維鍵）挑 512 顆，權重 512·softmax（平均 1）。鍵不做 weight decay。目前用遮罩的 GEMM，768 顆都會算，實際乘加量比名義高（6 層版 0.953 vs 0.828）。G×768 > N，所以初始成員表是循環切片，每顆細胞屬於 1 或 2 條電路。
+- V 的初始化一律用每輪的**活躍**細胞數：std = 1/√(C·k·512·d)，所以 gated 版與主組相同。
+
+## Stage 2 持續學習（`continual.py`，規格書第 5 節）
+
+```python
+from continual import select_editable_cells, SparseAtomicEditor
+sel = select_editable_cells(model, fact_idx, background_idx, edit_top_cells=2000)
+ed = SparseAtomicEditor(model, sel, lr=1e-2)
+info = ed.edit(fact_idx, fact_targets, steps=50, segment_id="fact-1")
+ed.rollback("fact-1")
+```
+
+- **交集保護濾網**：候選是新事實的 token 被路由到的電路（任一輪、任一 CoME 層）的成員。依重疊度 r_i 由低到高、再依背景激活由低到高排序，取前 `edit_top_cells` 顆。
+  - r_i 跨所有共用同一個池的層加總。
+  - 背景激活用該層 RMSNorm 後的輸入（第 1 輪的輸入）計算。
+- **稀疏編輯器**：所有參數凍結，只對 S 內的 U、W_gate、V 列做 Adam 更新。其他列、routers、共享專家、attention、骨幹逐位元不變。模型在 eval 模式，不收集統計也不重組。
+- **帳本與撤銷**：每段記錄 Δ = W_after − W_before，`rollback` 做 W_S −= Δ。
+  - Δ 用 float64 存。fp32 的 W_after − (W_after − W_before) 一般不會剛好等於 W_before，有測試示範。
+  - 寫入時逐元素檢查 fp64 這條路是否精確，不精確的元素另存原值；測試裡這樣的元素是 0 個。
+  - 最近一段撤銷（LIFO）是逐位元精確的。撤銷較舊的一段、而較新的一段也改到同一列時，只做 W −= Δ，不保證逐位元。
+- **測試**（`tests/test_continual_journal.py`）：
+  - 選出的細胞平均重疊度 1.00，隨機抽候選是 2.43。
+  - 非 S 與所有 router 差值 0。
+  - 事實 loss 5.57 → 4.58。這是隨機初始化的小模型；門檻我設「至少降 10%」。
+  - 撤銷後 logits `max_abs_diff == 0.0`；兩段依序撤銷也完全還原；unipool 的共用池只編輯一份。
 
 ## PEER-CoE-Free 對照組（`--arm peer_free`）
 
@@ -120,5 +165,4 @@ log 寫在 `runs/come_v2/log.jsonl`，每筆含 `loss, lb_loss, backbone_grad_no
 
 ## 未實作
 
-- Stage 2 持續學習（交集保護濾網、逐段撤銷帳本）。
 - Triton grouped GEMM（目前是補零的 batched GEMM，見 Code review 修正第 5 點）。

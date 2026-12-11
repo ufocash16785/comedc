@@ -1,0 +1,37 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.18, pytest-9.1.1, pluggy-1.6.0 -- /usr/bin/python3
+cachedir: .pytest_cache
+rootdir: /home/claude/comedc
+plugins: anyio-4.15.1
+collecting ... collected 27 items
+
+tests/test_audit_parity.py::test_cell_arms_param_and_active_parity[[4,8]] PASSED [  3%]
+tests/test_audit_parity.py::test_cell_arms_param_and_active_parity[[1,3,5,7,9,11]] PASSED [  7%]
+tests/test_audit_parity.py::test_dense_baselines PASSED                  [ 11%]
+tests/test_audit_parity.py::test_gate_scale_restores_grad_magnitude PASSED [ 14%]
+tests/test_batched_equivalence.py::test_batched_equals_loop[False-dyn_coe] PASSED [ 18%]
+tests/test_batched_equivalence.py::test_batched_equals_loop[False-dyn_flat] PASSED [ 22%]
+tests/test_batched_equivalence.py::test_batched_equals_loop[False-coe_fixed] PASSED [ 25%]
+tests/test_batched_equivalence.py::test_batched_equals_loop[True-dyn_coe] PASSED [ 29%]
+tests/test_batched_equivalence.py::test_batched_equals_loop[True-dyn_flat] PASSED [ 33%]
+tests/test_batched_equivalence.py::test_batched_equals_loop[True-coe_fixed] PASSED [ 37%]
+tests/test_batched_equivalence.py::test_batched_stats_match_loop PASSED  [ 40%]
+tests/test_batched_equivalence.py::test_fallback_to_loop_when_routing_is_unbalanced PASSED [ 44%]
+tests/test_batched_equivalence.py::test_full_model_batched_equals_loop PASSED [ 48%]
+tests/test_continual_journal.py::test_filter_prefers_low_overlap_cells PASSED [ 51%]
+tests/test_continual_journal.py::test_edit_touches_only_S_and_rollback_is_bit_exact PASSED [ 55%]
+tests/test_continual_journal.py::test_two_segments_lifo_rollback_is_bit_exact PASSED [ 59%]
+tests/test_continual_journal.py::test_unipool_shared_rows_edited_once PASSED [ 62%]
+tests/test_continual_journal.py::test_fp32_delta_would_not_be_exact PASSED [ 66%]
+tests/test_variants.py::test_full_size_counts PASSED                     [ 70%]
+tests/test_variants.py::test_full_size_fwd_bwd_finite PASSED             [ 74%]
+tests/test_variants.py::test_gated_keeps_exactly_m_active_cells_per_token PASSED [ 77%]
+tests/test_variants.py::test_gated_dispatch_equivalence[loop] PASSED     [ 81%]
+tests/test_variants.py::test_gated_dispatch_equivalence[batched] PASSED  [ 85%]
+tests/test_variants.py::test_ucb_idle_bookkeeping_and_bonus PASSED       [ 88%]
+tests/test_variants.py::test_short_training_no_nan[dyn_coe_ucb] PASSED   [ 92%]
+tests/test_variants.py::test_short_training_no_nan[unipool_coe] PASSED   [ 96%]
+tests/test_variants.py::test_short_training_no_nan[dyn_coe_gated] PASSED [100%]
+
+======================== 27 passed in 62.74s (0:01:02) =========================
+EXIT 0
