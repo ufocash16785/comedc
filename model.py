@@ -115,6 +115,8 @@ class DynamicCircuitFFN(nn.Module):
         self.collect_stats = False   # turned on by the trainer on stats steps
         self.swap_rounds = False     # eval-only ablation: apply routers in reverse order (spec 4, gate 2)
         self.cfg = cfg
+        self.gate_mult = float(G) if cfg.circuit_gate_mult is None else float(cfg.circuit_gate_mult)
+        self.last_impl = None        # "bmm" or "loop": what the last forward used
 
     # ---- init (spec 3.1) ----
     @torch.no_grad()
@@ -170,27 +172,13 @@ class DynamicCircuitFFN(nn.Module):
             if self.training:
                 self._usage[t] += counts.detach()
 
-            # dispatch: sort (token, slot) pairs by circuit, one dense GEMM per circuit
+            # dispatch: sort (token, slot) pairs by circuit
             flat_c = topi.reshape(-1)
             flat_tok = torch.arange(n, device=x.device).repeat_interleave(k)
-            flat_w = topv.reshape(-1)
+            flat_w = topv.reshape(-1) * self.gate_mult     # G * s_{t,g}: expected weight 1 per circuit
             sort_idx = torch.argsort(flat_c, stable=True)
-            tok_sorted, w_sorted = flat_tok[sort_idx], flat_w[sort_idx]
-            bounds = counts.long().cumsum(0).tolist()
-            delta = torch.zeros_like(x)
-            start = 0
-            for g in range(G):
-                end = bounds[g]
-                if end == start:
-                    continue
-                toks = tok_sorted[start:end]
-                xs = x[toks]                                                # [n_g, d]
-                h = F.silu(xs @ Wg[g].t()) * (xs @ Ug[g].t())               # [n_g, m]
-                out = h @ Vg[g]                                             # [n_g, d]
-                delta.index_add_(0, toks, (out * w_sorted[start:end, None].to(out.dtype)).to(delta.dtype))
-                if self.collect_stats and self.training:
-                    self._collect(g, xs.detach(), h.detach())
-                start = end
+            delta = self._run_circuits(x, flat_tok[sort_idx], flat_w[sort_idx], flat_c[sort_idx],
+                                       counts.long(), Wg, Ug, Vg)
             x = x + delta / math.sqrt(C)
 
         if self.training and C >= 2 and k == 1 and not self.swap_rounds:
@@ -199,6 +187,64 @@ class DynamicCircuitFFN(nn.Module):
 
         y_minus_x0 = (x - x0f) + self.shared(x0f)   # y - x^(0); the block adds this to the residual
         return y_minus_x0.view(B, T, d), lb_total / C
+
+    def _run_circuits(self, x, tok_sorted, w_sorted, circ_sorted, counts, Wg, Ug, Vg):
+        """sum over selected circuits of w * Circuit_g(x), scattered back to tokens. [n, d]"""
+        G, d = self.G, self.d
+        n_slots = tok_sorted.numel()
+        cap = int(counts.max()) if n_slots else 0
+        stats = self.collect_stats and self.training
+        delta = torch.zeros_like(x)
+        if self.cfg.circuit_impl == "bmm" and 0 < cap * G <= self.cfg.bmm_max_pad * n_slots:
+            self.last_impl = "bmm"
+            starts = counts.cumsum(0) - counts
+            rank = torch.arange(n_slots, device=x.device) - starts[circ_sorted]      # slot inside its circuit
+            Xp = x.new_zeros(G, cap, d).index_put((circ_sorted, rank), x[tok_sorted])   # [G, cap, d], zero-padded
+            h = F.silu(torch.bmm(Xp, Wg.transpose(1, 2))) * torch.bmm(Xp, Ug.transpose(1, 2))   # [G, cap, m]
+            out = torch.bmm(h, Vg)[circ_sorted, rank]                                 # [n_slots, d]
+            delta.index_add_(0, tok_sorted, (out * w_sorted[:, None].to(out.dtype)).to(delta.dtype))
+            if stats:
+                self._collect_batched(Xp.detach(), h.detach(), counts)
+            return delta
+        self.last_impl = "loop"
+        bounds = counts.cumsum(0).tolist()
+        start = 0
+        for g in range(G):
+            end = bounds[g]
+            if end == start:
+                continue
+            toks = tok_sorted[start:end]
+            xs = x[toks]                                                # [n_g, d]
+            h = F.silu(xs @ Wg[g].t()) * (xs @ Ug[g].t())               # [n_g, m]
+            out = h @ Vg[g]                                             # [n_g, d]
+            delta.index_add_(0, toks, (out * w_sorted[start:end, None].to(out.dtype)).to(delta.dtype))
+            if stats:
+                self._collect(g, xs.detach(), h.detach())
+            start = end
+        return delta
+
+    @torch.no_grad()
+    def _collect_batched(self, Xp, h, counts):
+        """Same statistics as _collect, for all circuits at once (padded rows are zero and excluded)."""
+        G, N = self.G, self.N
+        dev = Xp.device
+        valid = counts > 0
+        gi = torch.arange(G, device=dev)[:, None]
+        a_mem = h.float().abs().sum(1) / counts.clamp_min(1)[:, None].float()     # [G, m]
+        idx = (gi * N + self.M)[valid].reshape(-1)
+        self._stat_sum.index_add_(0, idx, a_mem[valid].reshape(-1))
+        self._stat_cnt.index_add_(0, idx, torch.ones_like(idx, dtype=torch.float32))
+        nc, S = self.gcfg.stats_candidates, self.gcfg.stats_tokens_per_circuit
+        if nc <= 0:
+            return
+        r = (torch.rand(G, S, device=dev) * counts[:, None].float()).long()      # random real rows per circuit
+        Xs = Xp[gi, r]                                                            # [G, S, d]
+        cand = torch.randint(0, N, (nc,), device=dev)
+        hc = F.silu(Xs @ self.W_gate[cand].t().to(Xs.dtype)) * (Xs @ self.U[cand].t().to(Xs.dtype))   # [G, S, nc]
+        a_c = hc.float().abs().mean(1)                                            # [G, nc]
+        idx = (gi * N + cand[None])[valid].reshape(-1)
+        self._stat_sum.index_add_(0, idx, a_c[valid].reshape(-1))
+        self._stat_cnt.index_add_(0, idx, torch.ones_like(idx, dtype=torch.float32))
 
     # ---- co-activation statistics (spec 2.1 step 1, no grad) ----
     @torch.no_grad()
@@ -242,8 +288,20 @@ class DynamicCircuitFFN(nn.Module):
 
     # ---- overlapping top-m regrouping (spec 2.1 step 2) ----
     @torch.no_grad()
-    def regroup(self, generator=None):
+    def share_penalty_at(self, progress):
+        g = self.gcfg
+        p = min(max(progress, 0.0), 1.0)
+        if g.share_penalty_schedule == "constant":
+            return g.share_penalty
+        if g.share_penalty_schedule == "linear":
+            return g.share_penalty_final + (g.share_penalty - g.share_penalty_final) * (1 - p)
+        if g.share_penalty_schedule == "cosine":
+            return g.share_penalty_final + (g.share_penalty - g.share_penalty_final) * 0.5 * (1 + math.cos(math.pi * p))
+        raise ValueError(g.share_penalty_schedule)
+
+    def regroup(self, generator=None, progress=0.0):
         G, m, N = self.G, self.m, self.N
+        sp = self.share_penalty_at(progress)
         rmax, pen, chunk = self.gcfg.max_overlap, self.gcfg.overlap_penalty, self.gcfg.assign_chunk
         score = self.affinity()
         scale = score.clamp_min(0).mean().clamp_min(1e-8)
@@ -264,8 +322,8 @@ class DynamicCircuitFFN(nn.Module):
                     s[excess > 0] = -float("inf")
                 else:
                     s = s - pen * excess * scale
-                if self.gcfg.share_penalty > 0:
-                    s = s - self.gcfg.share_penalty * counts * scale
+                if sp > 0:
+                    s = s - sp * counts * scale
                 s[taken[g]] = -float("inf")
                 pick = s.topk(need).indices
                 taken[g, pick] = True
@@ -275,7 +333,7 @@ class DynamicCircuitFFN(nn.Module):
         old_M = self.M.clone()
         churn = self._churn(old_M, new_M)
         self.M.copy_(new_M)
-        return {"membership_churn_rate": churn}
+        return {"membership_churn_rate": churn, "share_penalty": sp}
 
     def _churn(self, old_M, new_M):
         G, N = self.G, self.N
@@ -481,8 +539,10 @@ class Block(nn.Module):
         self.norm1 = RMSNorm(cfg.d_model, cfg.norm_eps)
         self.attn = Attention(cfg)
         self.norm2 = RMSNorm(cfg.d_model, cfg.norm_eps)
-        self.use_come = use_come
-        if not use_come:
+        self.use_come = use_come and cfg.arm != "dense_iso"
+        if use_come and cfg.arm == "dense_iso":
+            self.ffn = SwiGLU(cfg.d_model, cfg.iso_width())       # Iso-Active-Compute dense control
+        elif not use_come:
             self.ffn = SwiGLU(cfg.d_model, cfg.d_ff_dense)
         elif cfg.arm == "peer_free":
             self.ffn = PeerFreeFFN(cfg, gcfg)
@@ -573,5 +633,5 @@ class CoMEv2(nn.Module):
             "active_cells_per_token_per_layer": (
                 self.cfg.n_rounds * (self.cfg.peer_heads * self.cfg.peer_topk if self.cfg.arm == "peer_free"
                                      else self.cfg.k_grp * self.cfg.circuit_size)
-                if self.cfg.come_layers else 0),
+                if self.come_modules() else 0),
         }

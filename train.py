@@ -4,7 +4,7 @@ Usage (4090, first throughput check on layers [4, 8]):
     python train.py --come_layers 4,8 --train_bin data/train.bin --val_bin data/val.bin
 Full run:
     python train.py --train_bin data/train.bin --val_bin data/val.bin
-Control arms:  --arm dyn_flat | coe_fixed | peer_free | dense
+Control arms:  --arm dyn_flat | coe_fixed | peer_free | dense | dense_iso
 """
 import argparse
 import json
@@ -139,7 +139,7 @@ def train(mc: ModelConfig, gc: GroupingConfig, tc: TrainConfig, cell_pool_wd=0.0
         print(f"[params] {pc}")
 
     phase_b_start = int(gc.phase_a_frac * tc.total_steps)
-    regroup_enabled = mc.arm not in ("coe_fixed", "peer_free") and len(mc.come_layers) > 0
+    regroup_enabled = mc.arm in ("dyn_coe", "dyn_flat") and len(model.come_modules()) > 0
     history = []
     t0 = time.time()
     tokens_since = 0
@@ -183,16 +183,18 @@ def train(mc: ModelConfig, gc: GroupingConfig, tc: TrainConfig, cell_pool_wd=0.0
             for m in model.come_modules():
                 m.commit_stats()
         if regroup_enabled and step > 0 and step % gc.regroup_every == 0 and step < phase_b_start:
-            churns = [m.regroup()["membership_churn_rate"] for m in model.come_modules()]
+            outs = [m.regroup(progress=step / max(1, phase_b_start)) for m in model.come_modules()]
+            churns = [o["membership_churn_rate"] for o in outs]
             last_churn = float(np.mean(churns))
-            regroup_info = {"membership_churn_rate": last_churn,
+            regroup_info = {"membership_churn_rate": last_churn, "share_penalty": outs[0]["share_penalty"],
                             "per_layer_churn": [round(c, 4) for c in churns]}
 
         if step % tc.log_every == 0 or regroup_info or step == tc.total_steps - 1:
             dt = time.time() - t0
             rec = {"step": step, "phase": "A" if step < phase_b_start else "B", "lr": lr,
                    "loss": loss_acc, "lb_loss": lb_acc, **gn, "total_grad_norm": total_norm,
-                   "clip_scale": clip_scale, "tokens_per_s": tokens_since / max(dt, 1e-9)}
+                   "clip_scale": clip_scale, "tokens_per_s": tokens_since / max(dt, 1e-9),
+                   "circuit_impl": getattr(model.come_modules()[0], "last_impl", None) if model.come_modules() else None}
             rec.update(structure_summary(model))
             if model.come_modules():
                 rs = [m.pop_routing_stats() for m in model.come_modules()]
@@ -242,7 +244,7 @@ def train(mc: ModelConfig, gc: GroupingConfig, tc: TrainConfig, cell_pool_wd=0.0
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arm", default="dyn_coe", choices=["dyn_coe", "dyn_flat", "coe_fixed", "peer_free", "dense"])
+    ap.add_argument("--arm", default="dyn_coe", choices=["dyn_coe", "dyn_flat", "coe_fixed", "peer_free", "dense", "dense_iso"])
     ap.add_argument("--come_layers", default=None, help="comma list, e.g. 4,8")
     ap.add_argument("--n_circuits", type=int, default=None)
     ap.add_argument("--train_bin", default=None)
@@ -252,6 +254,11 @@ def main():
     ap.add_argument("--grad_accum", type=int, default=None)
     ap.add_argument("--out_dir", default=None)
     ap.add_argument("--compile", action="store_true")
+    ap.add_argument("--lr", type=float, default=None, help="default 3e-4 (spec v1.0 3.1)")
+    ap.add_argument("--share_penalty", type=float, default=None)
+    ap.add_argument("--share_penalty_schedule", default=None, choices=["constant", "linear", "cosine"])
+    ap.add_argument("--share_penalty_final", type=float, default=None)
+    ap.add_argument("--circuit_impl", default=None, choices=["bmm", "loop"])
     a = ap.parse_args()
     mc, gc, tc = ModelConfig(arm=a.arm), GroupingConfig(), TrainConfig()
     if a.come_layers:
@@ -261,6 +268,13 @@ def main():
     for k in ("train_bin", "val_bin", "total_steps", "batch_size", "grad_accum", "out_dir"):
         if getattr(a, k) is not None:
             setattr(tc, k, getattr(a, k))
+    if a.lr is not None:
+        tc.lr = a.lr
+    for k in ("share_penalty", "share_penalty_schedule", "share_penalty_final"):
+        if getattr(a, k) is not None:
+            setattr(gc, k, getattr(a, k))
+    if a.circuit_impl:
+        mc.circuit_impl = a.circuit_impl
     tc.compile = a.compile
     train(mc, gc, tc)
 

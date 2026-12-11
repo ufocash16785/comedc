@@ -6,6 +6,48 @@
     "circuit_router": 0,
     "active_cells_per_token_per_layer": 0
   },
+  "params::dense_iso layers [4,8]": {
+    "total": "120.01M",
+    "non_embedding": "81.41M",
+    "cell_pool": 0,
+    "circuit_router": 0,
+    "active_cells_per_token_per_layer": 0,
+    "ffn_width_by_layer": [
+      2048,
+      2048,
+      2048,
+      2048,
+      1280,
+      2048,
+      2048,
+      2048,
+      1280,
+      2048,
+      2048,
+      2048
+    ]
+  },
+  "params::dense_iso layers [1,3,5,7,9,11]": {
+    "total": "112.93M",
+    "non_embedding": "74.34M",
+    "cell_pool": 0,
+    "circuit_router": 0,
+    "active_cells_per_token_per_layer": 0,
+    "ffn_width_by_layer": [
+      2048,
+      1280,
+      2048,
+      1280,
+      2048,
+      1280,
+      2048,
+      1280,
+      2048,
+      1280,
+      2048,
+      1280
+    ]
+  },
   "params::dyn_coe layers [4,8]": {
     "total": "190.89M",
     "non_embedding": "152.29M",
@@ -35,61 +77,77 @@
     "active_cells_per_token_per_layer": 1024
   },
   "full_size_fwd_bwd": {
-    "loss": 11.0668,
-    "lb": 1.5694,
+    "loss": 11.0248,
+    "lb": 1.2891,
     "grad_norms": {
-      "backbone": 29.52173,
-      "circuit_router": 0.04854,
-      "cell_pool": 1.17792
+      "backbone": 33.71865,
+      "circuit_router": 1.06884,
+      "cell_pool": 41.09108
     },
-    "fwd_bwd_seconds_cpu": 7.4
+    "fwd_bwd_seconds_cpu": 8.4,
+    "circuit_impl_used": "bmm"
+  },
+  "gate_scale_full_size": {
+    "old_gate_x1": {
+      "backbone": 29.85931,
+      "circuit_router": 0.0414,
+      "cell_pool": 1.08872
+    },
+    "new_gate_xG": {
+      "backbone": 33.71865,
+      "circuit_router": 1.06884,
+      "cell_pool": 41.09108
+    },
+    "cell_pool_ratio": 37.74,
+    "router_ratio": 25.82
   },
   "regroup_invariants": {
-    "membership_churn_rate": 0.9710693359375,
-    "circuit_overlap_jaccard": 0.003588402643799782,
-    "circuit_overlap_jaccard_adj": 0.0034914081916213036,
-    "circuit_overlap_jaccard_max": 0.01890547201037407,
+    "membership_churn_rate": 0.968994140625,
+    "share_penalty": 1.0,
+    "circuit_overlap_jaccard": 0.0035890720319002867,
+    "circuit_overlap_jaccard_adj": 0.0034644263796508312,
+    "circuit_overlap_jaccard_max": 0.02093718759715557,
     "cell_coverage_frac": 0.945068359375,
     "cell_max_overlap": 4
   },
   "small_training": {
-    "loss_first": 6.2628,
-    "loss_last": 1.4433,
+    "loss_first": 6.2568,
+    "loss_last": 1.4612,
     "val": {
       "step": 399,
-      "val_loss": 1.4394116401672363,
-      "val_ppl": 4.21821325950169,
-      "val_loss_swapped_rounds": 1.4545493245124816,
-      "swap_penalty": 0.015137684345245317
+      "val_loss": 1.4534384727478027,
+      "val_ppl": 4.277798348763452,
+      "val_loss_swapped_rounds": 1.7559977531433106,
+      "swap_penalty": 0.30255928039550795
     },
     "churn_by_regroup": [
-      0.8071,
-      0.6865,
-      0.6377,
-      0.6406,
-      0.6318,
-      0.6494
+      0.8032,
+      0.7153,
+      0.7153,
+      0.7212,
+      0.7441,
+      0.7334
     ],
     "final_structure": {
-      "circuit_overlap_jaccard": 0.015277205966413021,
-      "cell_coverage_frac": 0.81591796875,
+      "circuit_overlap_jaccard": 0.004127759661059827,
+      "cell_coverage_frac": 0.9404296875,
       "router_usage_entropy": [
-        0.9943,
-        0.9889
+        0.9815,
+        0.9935
       ],
-      "cross_round_asymmetry": 0.9526368379592896
+      "cross_round_asymmetry": 0.8358054459095001
     }
   },
   "arm::dyn_flat": {
-    "loss_first": 6.2644,
-    "loss_last": 2.452,
+    "loss_first": 6.2593,
+    "loss_last": 2.6824,
     "rounds": 1,
     "k_grp": 2,
     "params": 1340544
   },
   "arm::coe_fixed": {
-    "loss_first": 6.2628,
-    "loss_last": 2.3815,
+    "loss_first": 6.2568,
+    "loss_last": 2.4379,
     "rounds": 2,
     "k_grp": 1,
     "params": 1344640
@@ -108,35 +166,95 @@
     "k_grp": 1,
     "params": 722048
   },
+  "arm::dense_iso": {
+    "loss_first": 6.2743,
+    "loss_last": 2.5397,
+    "rounds": 2,
+    "k_grp": 1,
+    "params": 648320
+  },
   "peer_free_checks": {
     "product_key_exact": true,
     "lb_init_small": 1.0105,
-    "full_size_loss": 11.0621,
-    "full_size_lb": 2.5942,
+    "full_size_loss": 10.948,
+    "full_size_lb": 2.5832,
     "grad_norms": {
-      "backbone": 28.27093,
-      "circuit_router": 0.48555,
-      "cell_pool": 13.24514
+      "backbone": 29.79324,
+      "circuit_router": 0.47825,
+      "cell_pool": 13.57421
     },
     "fwd_bwd_seconds_cpu": 4.5
   },
   "peer_free_vs_dyn_coe_400": {
     "dyn_coe": {
-      "loss_last": 1.4433,
-      "val_loss": 1.4394,
-      "swap_penalty": 0.0151,
-      "tokens_per_s_cpu": 13178
+      "loss_last": 1.4612,
+      "val_loss": 1.4534,
+      "swap_penalty": 0.3026,
+      "tokens_per_s_cpu": 17003
     },
     "peer_free": {
       "loss_last": 1.4363,
       "val_loss": 1.4305,
       "swap_penalty": 1.6859,
-      "tokens_per_s_cpu": 3964,
+      "tokens_per_s_cpu": 3931,
       "cell_coverage_frac_last_window": 1.0,
       "router_usage_entropy": [
         0.9779,
         0.9688
       ]
+    }
+  },
+  "bmm_vs_loop": {
+    "dyn_coe": {
+      "out_max_abs_diff": 0.0,
+      "grad_rel_diff_max": 0.0,
+      "router_grad_rel_diff": 0.0,
+      "member_stats_max_diff": 0.0
+    },
+    "dyn_flat": {
+      "out_max_abs_diff": 0.0,
+      "grad_rel_diff_max": 0.0,
+      "router_grad_rel_diff": 0.0,
+      "member_stats_max_diff": 0.0
+    }
+  },
+  "share_penalty_schedule_cosine": [
+    1.0,
+    0.897,
+    0.65,
+    0.403,
+    0.3
+  ],
+  "gate_before_after_400": {
+    "old_gate_x1": {
+      "loss_last": 1.4459,
+      "val_loss": 1.4393,
+      "swap_penalty": 0.0152,
+      "cell_pool_grad_norm": 0.3358,
+      "circuit_router_grad_norm": 0.0322,
+      "cell_coverage_frac": 0.8135,
+      "circuit_overlap_jaccard": 0.0158,
+      "mean_cell_pool_grad_norm": 0.351,
+      "mean_router_grad_norm": 0.049
+    },
+    "new_gate_xG": {
+      "loss_last": 1.4612,
+      "val_loss": 1.4534,
+      "swap_penalty": 0.3026,
+      "cell_pool_grad_norm": 0.4766,
+      "circuit_router_grad_norm": 0.1137,
+      "cell_coverage_frac": 0.9404,
+      "circuit_overlap_jaccard": 0.0041,
+      "mean_cell_pool_grad_norm": 0.6583,
+      "mean_router_grad_norm": 0.1284
+    },
+    "peer_free": {
+      "swap_penalty": 1.6859,
+      "cell_pool_grad_norm": 0.5835,
+      "circuit_router_grad_norm": 0.0453,
+      "cell_coverage_frac": 1.0,
+      "mean_cell_pool_grad_norm": 0.6945,
+      "mean_router_grad_norm": 0.1139
     }
   }
 }

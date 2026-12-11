@@ -35,3 +35,28 @@ text＝本機約 6MB 的英文授權條款與 README／CHANGELOG，byte-level（
 - 這些都是 400 步的小模型，真正的取捨要在 4090 上的長訓練確認。
 
 重現：experiments/make_data.py 產生資料，experiments/sweep.py <markov|topic|text> <seed> <share_penalty> 跑一組。
+
+# 第三輪：code review 修正門控之後（2026-12-11）
+
+同一個小模型，真實文字（text），每組 3 個 seed。「×1」是修正前的門控 s_{t,g}，「×G」是修正後的 G·s_{t,g}。除註明外 lr 3e-3。
+
+| 設定 | val loss（平均，最小–最大） | 覆蓋率 | Jaccard | 最後一次 churn | swap_penalty |
+|---|---|---|---|---|---|
+| ×1，share_penalty 1.0（修正前） | 2.165（2.104–2.246） | 0.546 | 0.054 | 0.620 | 約 −0.06 |
+| ×G，share_penalty 0 | 2.424（2.339–2.507） | 0.354 | 0.094 | 0.607 | 0.316 |
+| ×G，share_penalty 1.0 | 2.399（2.324–2.443） | 0.648 | 0.037 | 0.684 | 0.074 |
+| ×G，share_penalty cosine 1.0→0.3 | 2.386（2.297–2.457） | 0.454 | 0.069 | 0.591 | 0.177 |
+| ×1，share_penalty 1.0，lr 1e-3 | 2.100（2.088–2.114） | 0.642 | 0.035 | 0.575 | −0.064 |
+| ×G，share_penalty 1.0，lr 1e-3 | 2.200（2.153–2.245） | 0.751 | 0.022 | 0.686 | −0.042 |
+| PEER-CoE-Free（同尺度，無電路） | 2.216（2.194–2.258） | 1.000 | — | — | 0.123 |
+
+「×1，新程式」重跑 3 個 seed 得到 val 2.166、覆蓋率 0.541，與修正前一致，所以 batched GEMM 沒有改變結果，差異都來自門控。
+
+結論：
+- 門控 ×G 讓 share_penalty 1.0 的覆蓋率從 55% 升到 65%（lr 1e-3 時 75%），電路與路由器的梯度變大，馬可夫資料上 swap_penalty 從 0.015 升到 0.30。
+- 但在這個 400 步的小模型上，真實文字的 val loss 變差：同 lr 3e-3 差 0.23，同 lr 1e-3 差 0.10。同尺度的 PEER 也比舊門控差約 0.05，所以一部分是「分支輸出變大、小模型短訓練較難穩定」，但主組還比 PEER 再差 0.18。
+- 舊門控在小模型上 loss 較好，很可能是因為電路分支幾乎沒作用、模型主要靠骨幹與共享專家。這不能直接推到 1 億參數、30k 步的正式訓練。
+- 建議 4090 上 `--come_layers 4,8` 的第一輪同時跑：dyn_coe（預設 ×G）、`circuit_gate_mult=1.0`、`dense_iso`，比前幾千步的 val loss 與 churn 再決定。
+- churn 在 ×G 下仍約 0.6–0.7，沒有因為修正尺度而下降。cosine 衰減到 0.3 讓 churn 稍降（0.59），覆蓋率掉回 45%。
+
+重現：experiments/sweep.py <data> <seed> <share_penalty> [gate_mult 或 -] [schedule:final]，環境變數 SWEEP_LR、SWEEP_ARM。結果在 experiments/results_review_fix.jsonl。

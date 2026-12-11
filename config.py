@@ -29,6 +29,15 @@ class ModelConfig:
     k_grp: int = 1                   # SPEC  top-k circuits per round (C=2 -> 1, C=1 -> 2)
     d_shared: int = 256              # SPEC  shared dense SwiGLU expert width
     router_init_std: float = 0.02    # DEFAULT  routers R_t are independent random init (spec 3.1)
+    # Circuit gate = circuit_gate_mult * s_{t,g}. None -> G, so a circuit's expected weight under a uniform
+    # router is 1.0 (same scale as PEER-CoE-Free's k * softmax, and independent of G). 1.0 = old behaviour,
+    # where s_{t,g} ~ 1/G shrank every circuit output by G (code review, 2026-12-11).
+    circuit_gate_mult: Optional[float] = None   # DEFAULT
+    # "bmm": pad tokens per circuit to the largest circuit load and run 3 batched GEMMs per round.
+    # "loop": one GEMM per circuit (G Python iterations). bmm falls back to loop when padding would
+    # exceed bmm_max_pad x the real token slots (very unbalanced routing, e.g. right after init).
+    circuit_impl: str = "bmm"        # DEFAULT
+    bmm_max_pad: float = 4.0         # DEFAULT
 
     # ---- init (spec 3.1) ----
     # Spec: U, W_gate ~ N(0, 1/sqrt(d)),  V ~ N(0, 1/sqrt(C*k*m*d)).
@@ -41,7 +50,9 @@ class ModelConfig:
     # "dyn_coe"   : DynCircuit-CoE (main)  C=2, top-1 per round, overlapping, regrouped
     # "dyn_flat"  : DynCircuit-Flat        C=1, top-2, overlapping, regrouped
     # "coe_fixed" : CoE-Coarse-Fixed       C=2, top-1, disjoint, never regrouped
-    # "dense"     : Std-Transformer        all layers dense FFN
+    # "dense"     : Std-Transformer        all layers dense FFN (d_ff_dense = 2048, backbone reference)
+    # "dense_iso" : Std-Transformer, Iso-Active-Compute: the come_layers use a dense SwiGLU of width
+    #               C*k*m + d_shared = 1280 (same active FFN MACs as dyn_coe), the other layers 2048
     # "peer_free" : PEER-CoE-Free          C=2, each token freely picks K_t=512 single cells per round
     #                                      (PEER product-key retrieval, no circuits, no regrouping)
     arm: str = "dyn_coe"
@@ -55,6 +66,10 @@ class ModelConfig:
     # Cell weights = peer_gate_scale * peer_topk * softmax(top-k scores) per head (fp32) -> mean weight 1 per cell.
     peer_gate_scale: float = 1.0     # DEFAULT
     peer_token_chunk: int = 512      # DEFAULT  tokens per gather chunk (recomputed in backward to bound memory)
+    d_ff_iso: Optional[int] = None   # dense_iso width; None -> n_rounds * k_grp * circuit_size + d_shared
+
+    def iso_width(self):
+        return self.d_ff_iso or (self.n_rounds * self.k_grp * self.circuit_size + self.d_shared)
 
     def apply_arm(self):
         if self.arm == "dyn_flat":
@@ -67,6 +82,8 @@ class ModelConfig:
                 "PEER-CoE-Free must pick the same number of cells per round as one circuit (Iso-Active-Compute)"
         elif self.arm == "dense":
             self.come_layers = []
+        elif self.arm == "dense_iso":
+            self.n_rounds, self.k_grp = 2, 1     # only used to size the iso-compute dense FFN
         else:
             raise ValueError(self.arm)
         return self
@@ -83,6 +100,12 @@ class GroupingConfig:
     # Coverage pressure (NOT in the spec): every membership a cell already holds lowers its score by
     # share_penalty * (mean affinity). Raises cell_coverage_frac at the cost of overlap. 0 = spec behaviour.
     share_penalty: float = 1.0       # USER CHOICE (2026-12-11), see smoke_results/coverage_sweep.md
+    # Optional decay of share_penalty over Phase A (progress p = step / Phase-B start):
+    #   "constant": share_penalty;  "linear": final + (start - final) * (1 - p);
+    #   "cosine": final + (start - final) * 0.5 * (1 + cos(pi * p)).
+    # Review suggestion if churn does not settle on long runs: share_penalty 0.3-0.5, or a decay to 0.
+    share_penalty_schedule: str = "constant"   # DEFAULT
+    share_penalty_final: float = 0.0           # DEFAULT  end value for linear / cosine
     assign_chunk: int = 64           # DEFAULT  round-robin chunk when circuits take turns picking cells (fairness)
     ema_decay: float = 0.99          # DEFAULT  EMA of co-activation matrix A[G, N]
     stats_every: int = 1             # DEFAULT  collect co-activation stats every k steps
@@ -97,7 +120,7 @@ class TrainConfig:
     batch_size: int = 8              # DEFAULT  micro-batch (4090)
     grad_accum: int = 4              # DEFAULT  -> 32 seqs * 1024 = 32,768 tokens/step
     seq_len: int = 1024              # DEFAULT
-    lr: float = 6e-4                 # DEFAULT
+    lr: float = 3e-4                 # SPEC v1.0 3.1 (AdamW lr 3e-4, cosine, clip 1.0 for every arm; v2 inherits it)
     min_lr_frac: float = 0.1         # DEFAULT  cosine floor
     warmup_steps: int = 1000         # DEFAULT
     weight_decay: float = 0.1        # DEFAULT
